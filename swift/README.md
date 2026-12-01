@@ -41,6 +41,10 @@ own, so every space starts signed out once.
 
 ## What's new
 
+- **Several windows.** ⌘N. Each window shows a space of its own, so work can
+  be in one and personal in another at the same time. Tabs belong to the
+  window that opened them, and every window's tabs and position come back
+  after a quit.
 - **Split view.** ⌥⌘S puts the next tab beside this one, up to four side by
   side. Drag the gaps to resize, ⌃⌘S flips between columns and rows, ⌥⌘W
   closes a pane and keeps the tab. The outlined pane is the one the keys go to.
@@ -54,6 +58,10 @@ own, so every space starts signed out once.
   unpacked folder. A `.crx` is checked the way Chrome checks it — the public
   key in the signed header has to hash to the id that was asked for, and sign
   the zip that came with it — then unpacked and handed to WebKit.
+- **The whole sidebar drags.** Favorites reorder by dragging, and a tab or a
+  bookmark dropped on the grid becomes a favorite, alongside the folder tree
+  and tab list that already did. Folders and bookmarks rename in place —
+  ⌥⌘N makes a folder and puts the cursor straight in it.
 
 ## What changed because the engine changed
 
@@ -93,7 +101,8 @@ both talk to.
 MyArc https://example.com              open a URL on launch
 MyArc --split <url> <url>              open them side by side
 MyArc --snapshot out.png 6             save a picture of the window, then quit
-MyArc --selftest                       check the blocker and the wiring
+MyArc --selftest                       check the blocker, windows and wiring
+MyArc --newwindow                      open a second window at launch
 ```
 
 ## Rough edges
@@ -102,13 +111,13 @@ MyArc --selftest                       check the blocker and the wiring
   three days, when EasyList is refetched. Most of that is WebKit's own rule
   compiler. Day to day the app sits at ~100 MB. Doing the conversion in a
   short-lived helper process would hand the memory straight back.
-- **Favorites don't reorder by dragging yet.** Dragging works in the folder
-  tree and the tab list; the favorites grid is click and context menu only.
-- **Renaming is a dialog, not an inline field.**
 - **Extensions get the permissions their manifest asks for**, without a
   prompt. Fine for extensions you chose; worth a consent sheet before this is
   handed to anyone else.
 - **Complicated extensions may not work.** WebKit implements the extension
   APIs; it does not implement Chrome's quirks, and the reference browser
   carries thousands of lines of shims for the gap. None of that is here.
-- **One window.** ⌘N isn't wired up.
+- **Renaming a space is still a dialog.** Folders and bookmarks rename in
+  place; a space is an icon in the footer with no label to type into.
+- **Incognito is shared between windows.** There is one temporary space, so
+  leaving it in any window ends it everywhere.

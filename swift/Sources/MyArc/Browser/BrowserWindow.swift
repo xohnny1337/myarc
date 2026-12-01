@@ -1,7 +1,12 @@
 import WebKit
 
-// The window: a sidebar on the left, the pages on the right, and everything
-// the menus and the sidebar can ask for. One window for now, as before.
+// A window: a sidebar on the left, the pages on the right, and everything
+// the menus and the sidebar can ask for.
+//
+// There can be several. Each one is showing a space of its own — work in
+// this window, personal in that one — so the space in front is the window's,
+// not the app's. What the store keeps is only which space a new window opens
+// with. Tabs belong to the window that opened them.
 
 @MainActor
 final class BrowserWindow: NSObject, NSWindowDelegate {
@@ -16,6 +21,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     private var devBar: DevBar!
     private var commandBar: CommandBar?
     private var findBar: FindBar?
+    private var emptyLabel: NSTextField!
 
     /// Every open tab, in no particular order.
     private(set) var all: [Tab] = []
@@ -28,18 +34,37 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     var sidebarWidth: CGFloat
     private(set) var sidebarHidden = false
 
+    /// The space this window is showing.
+    private(set) var spaceID: String
+    var space: Space { store.space(spaceID) ?? store.data.spaces[0] }
+
+    /// Told when the window goes away, so the app can forget it.
+    var onClosed: ((BrowserWindow) -> Void)?
+
     private var sessionReady = false
     private var sessionSave: Timer?
 
-    init(store: Store, histories: Histories) {
+    /// `restoring` is the tabs this window had when the app last quit; a
+    /// window opened with ⌘N has none and starts empty.
+    init(store: Store, histories: Histories, spaceID: String? = nil, restoring: SavedWindow? = nil) {
         self.store = store
         self.histories = histories
+        self.spaceID = spaceID
+            ?? restoring?.activeSpaceId
+            ?? store.data.activeSpaceId
+            ?? store.data.spaces[0].id
+        if store.space(self.spaceID) == nil { self.spaceID = store.data.spaces[0].id }
         self.sidebarWidth = CGFloat(store.data.sidebarWidth ?? Double(Theme.sidebarDefault))
             .clamped(Theme.sidebarMin, Theme.sidebarMax)
         super.init()
         build()
-        Extensions.shared.window = self
-        restoreSession()
+        Extensions.shared.opened(window: self)
+        if let restoring {
+            restore(restoring)
+        } else {
+            sessionReady = true
+            refresh()
+        }
     }
 
     // MARK: - putting the window together
@@ -81,6 +106,12 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
         devBar.isHidden = true
         root.addSubview(devBar)
 
+        emptyLabel = NSTextField(labelWithString: "Press ⌘T to open a tab")
+        emptyLabel.font = NSFont.systemFont(ofSize: 13)
+        emptyLabel.textColor = Theme.textDim
+        emptyLabel.alignment = .center
+        root.addSubview(emptyLabel)
+
         resizer = Resizer()
         resizer.onDrag = { [weak self] width, done in self?.resizeSidebar(width, done: done) }
         root.addSubview(resizer)
@@ -121,6 +152,12 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
         )
         stage.inset = top
 
+        emptyLabel.isHidden = !stage.panes.isEmpty
+        emptyLabel.frame = NSRect(
+            x: left, y: size.height / 2 - 10,
+            width: max(0, size.width - left - Theme.gap), height: 20
+        )
+
         resizer.frame = NSRect(x: max(0, left - 3), y: 0, width: 6, height: size.height)
         resizer.isHidden = sidebarHidden
         resizer.startWidth = sidebarWidth
@@ -148,9 +185,11 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         saveSession()
+        Extensions.shared.closing(window: self, tabs: all)
         all.forEach { $0.close() }
         all = []
         window = nil
+        onClosed?(self)
     }
 
     // MARK: - tabs
@@ -181,7 +220,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
         restore: SavedTab? = nil,
         inNewPane: Bool = false
     ) -> Tab {
-        let space = space ?? store.space
+        let space = space ?? self.space
         let tab = Tab(url: url, space: space, bookmarkID: bookmarkID, restore: restore)
         tab.owner = self
         tab.onChange = { [weak self] changed in self?.tabChanged(changed) }
@@ -211,9 +250,10 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     func activate(_ tab: Tab) {
         guard all.contains(where: { $0 === tab }) else { return }
         // Following a tab into another space switches to it.
-        if tab.spaceID != store.space.id {
+        if tab.spaceID != space.id {
             discardIncognitoOnLeave()
-            store.data.activeSpaceId = tab.spaceID
+            spaceID = tab.spaceID
+            store.data.activeSpaceId = tab.spaceID // what the next new window opens with
             store.save()
             stage.show([])
         }
@@ -248,7 +288,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     func splitCurrent() {
         guard let active = activeTab else { return showCommandBar(newTab: true) }
         guard stage.panes.count < Stage.most else { return notify("Four pages side by side is the most") }
-        let others = tabs(in: store.space).filter { tab in
+        let others = tabs(in: space).filter { tab in
             tab !== active && !stage.panes.contains { $0 === tab }
         }
         if let next = others.first {
@@ -310,7 +350,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     }
 
     func clearTabs() {
-        looseTabs(in: store.space).forEach { close($0) }
+        looseTabs(in: space).forEach { close($0) }
     }
 
     private func lastTab(in spaceID: String) -> Tab? {
@@ -361,7 +401,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     }
 
     func historyFor(_ tab: Tab?) -> History {
-        let space = (tab.flatMap { store.space($0.spaceID) }) ?? store.space
+        let space = (tab.flatMap { store.space($0.spaceID) }) ?? self.space
         return histories.history(for: space)
     }
 
@@ -373,7 +413,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     }
 
     func openFavorite(_ index: Int) {
-        guard let node = store.space.favorites[safe: index] else { return }
+        guard let node = space.favorites[safe: index] else { return }
         openBookmark(node.id)
     }
 
@@ -381,7 +421,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     func pin(_ tab: Tab, _ target: Target) {
         guard tab.bookmarkID == nil, store.space(tab.spaceID)?.isIncognito != true else { return refresh() }
         let node = Node.bookmark(tab.title.isEmpty ? tab.url : tab.title, tab.url, favicon: tab.favicon)
-        guard store.insert(node, target) else { return refresh() }
+        guard store.insert(node, target, in: space) else { return refresh() }
         store.save()
         tab.bookmarkID = node.id
         loose.removeAll { $0 == tab.id }
@@ -389,7 +429,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     }
 
     func pinActive(_ target: Target) {
-        guard let activeTab, !store.space.isIncognito else { return }
+        guard let activeTab, !space.isIncognito else { return }
         if let id = activeTab.bookmarkID {
             moveNode(id, target)
         } else {
@@ -411,7 +451,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     }
 
     func moveNode(_ id: String, _ target: Target) {
-        if !store.space.isIncognito, store.move(id, target) { store.save() }
+        if !space.isIncognito, store.move(id, target, in: space) { store.save() }
         refresh()
     }
 
@@ -428,10 +468,10 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     }
 
     func newFolder(in parentID: String?) {
-        guard !store.space.isIncognito else { return }
+        guard !space.isIncognito else { return }
         let node = Node.folder("New Folder")
         if let parentID, let parent = store.node(parentID) { parent.open = true }
-        guard store.insert(node, Target(zone: .pinned, parentID: parentID)) else { return }
+        guard store.insert(node, Target(zone: .pinned, parentID: parentID), in: space) else { return }
         store.save()
         refresh()
         sidebar.beginRename(node.id)
@@ -455,11 +495,12 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     // MARK: - spaces
 
     func switchSpace(_ id: String) {
-        guard let next = store.space(id), next.id != store.space.id else { return }
+        guard let next = store.space(id), next.id != space.id else { return }
         discardIncognitoOnLeave()
         hideCommandBar()
         stage.show([])
         activeTab = nil
+        spaceID = id
         store.data.activeSpaceId = id
         store.save()
         if let last = lastTab(in: id) {
@@ -496,15 +537,16 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
             )
             guard answer.button == 0 else { return }
             all.filter { $0.spaceID == id }.forEach { close($0) }
-            let wasActive = store.space.id == id
+            let wasActive = space.id == id
             store.removeSpace(id)
+            if wasActive { spaceID = store.data.spaces[0].id }
             store.save()
             Profiles.forget(space)
             histories.forget(space)
             if wasActive {
                 activeTab = nil
                 stage.show([])
-                if let last = lastTab(in: store.space.id) { activate(last) } else { layoutViews() }
+                if let last = lastTab(in: space.id) { activate(last) } else { layoutViews() }
             }
             refresh()
         }
@@ -519,14 +561,14 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
             store.temporary = space
         }
         guard let incognito = store.temporary else { return }
-        if store.space.id != incognito.id {
-            store.returnSpaceID = store.space.id
+        if space.id != incognito.id {
+            store.returnSpaceID = space.id
             // The incognito space isn't in `spaces`, so switch by hand.
             discardIncognitoOnLeave()
             hideCommandBar()
             stage.show([])
             activeTab = nil
-            store.data.activeSpaceId = incognito.id
+            spaceID = incognito.id
             layoutViews()
             refresh()
         }
@@ -535,13 +577,13 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
 
     func closeIncognito() {
         guard let incognito = store.temporary else { return }
-        let wasActive = store.space.id == incognito.id
+        let wasActive = space.id == incognito.id
         all.filter { $0.spaceID == incognito.id }.forEach { close($0) }
         if wasActive {
-            store.data.activeSpaceId = store.returnSpaceID ?? store.data.spaces[0].id
+            spaceID = store.returnSpaceID ?? store.data.spaces[0].id
             activeTab = nil
             stage.show([])
-            if let last = lastTab(in: store.space.id) { activate(last) }
+            if let last = lastTab(in: space.id) { activate(last) }
         }
         Profiles.forget(incognito)
         store.temporary = nil
@@ -553,9 +595,9 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
 
     /// Leaving incognito throws it away, open tabs and all.
     private func discardIncognitoOnLeave() {
-        guard store.space.isIncognito, let leaving = store.temporary else { return }
+        guard space.isIncognito, let leaving = store.temporary else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.store.temporary?.id == leaving.id, self.store.space.id != leaving.id else { return }
+            guard let self, self.store.temporary?.id == leaving.id, self.space.id != leaving.id else { return }
             self.closeIncognito()
         }
     }
@@ -612,7 +654,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     /// Open tabs first (most recently used), then bookmarks with no tab open,
     /// then history.
     func commandItems() -> [CommandBar.Item] {
-        let space = store.space
+        let space = self.space
         let order = Array(recent.reversed()) + all.map(\.id)
         var seen = Set<UUID>()
         var items: [CommandBar.Item] = []
@@ -678,6 +720,10 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     }
 
     // MARK: - session
+    //
+    // Each window saves its own tabs. The app collects every window's and
+    // writes the file, so one window closing doesn't take the others' tabs
+    // out of it.
 
     func saveSessionSoon() {
         guard sessionReady else { return }
@@ -690,6 +736,15 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     func saveSession() {
         sessionSave?.invalidate()
         guard sessionReady else { return }
+        onSaveSession?()
+    }
+
+    /// Asked by the app when it writes the file.
+    var onSaveSession: (() -> Void)?
+
+    /// This window's tabs, ready for the file.
+    func sessionSnapshot() -> SavedWindow? {
+        guard sessionReady else { return nil }
         var spaces: [String: SavedSpace] = [:]
         for space in store.data.spaces {
             let ordered = tabs(in: space)
@@ -702,13 +757,25 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
                 }
             )
         }
-        let current = store.space.isIncognito ? store.returnSpaceID : store.space.id
-        SessionFile.write(SavedSession(activeSpaceId: current, spaces: spaces))
+        // An empty window is still a window, so it is saved either way.
+        let current = space.isIncognito ? store.returnSpaceID : space.id
+        let box = window?.frame
+        return SavedWindow(
+            activeSpaceId: current,
+            spaces: spaces,
+            frame: box.map { [$0.origin.x, $0.origin.y, $0.width, $0.height] }
+        )
     }
 
-    private func restoreSession() {
-        let saved = SessionFile.read()
-        for (spaceID, entry) in saved?.spaces ?? [:] {
+    private func restore(_ saved: SavedWindow) {
+        if let frame = saved.frame, frame.count == 4 {
+            let box = NSRect(x: frame[0], y: frame[1], width: frame[2], height: frame[3])
+            // Only if it still lands on a screen that exists.
+            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(box) }) {
+                window?.setFrame(box, display: false)
+            }
+        }
+        for (spaceID, entry) in saved.spaces {
             guard let space = store.space(spaceID), !space.isIncognito else { continue }
             var made: [Tab] = []
             for item in entry.tabs where !item.url.isEmpty {
@@ -726,11 +793,8 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
             loose += looseIDs
             if let front = made[safe: entry.active] { recent.append(front.id) }
         }
-        if let wanted = saved?.activeSpaceId, store.space(wanted) != nil {
-            store.data.activeSpaceId = wanted
-        }
         sessionReady = true
-        if let last = lastTab(in: store.space.id) { activate(last) } else { refresh() }
+        if let last = lastTab(in: space.id) { activate(last) } else { refresh() }
     }
 
     // MARK: - links from other apps

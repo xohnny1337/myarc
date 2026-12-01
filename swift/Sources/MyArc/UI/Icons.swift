@@ -112,6 +112,8 @@ final class Row: NSTableCellView {
         label.lineBreakMode = .byTruncatingTail
         label.cell?.truncatesLastVisibleLine = true
         addSubview(label)
+        // The outline view edits this field in place when a row is renamed.
+        textField = label
 
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -172,6 +174,27 @@ final class Row: NSTableCellView {
             x: inset + 22, y: (bounds.height - 16) / 2 - 1,
             width: max(0, bounds.width - inset - 22 - right), height: 17
         )
+    }
+
+    /// Turns the row's label into something you can type in.
+    func beginEditing(_ id: String, delegate: NSTextFieldDelegate) {
+        label.identifier = NSUserInterfaceItemIdentifier(id)
+        label.delegate = delegate
+        label.isEditable = true
+        label.isSelectable = true
+        label.isBordered = false
+        label.drawsBackground = true
+        label.backgroundColor = Theme.raised
+        label.focusRingType = .none
+        window?.makeFirstResponder(label)
+        label.currentEditor()?.selectAll(nil)
+    }
+
+    func endEditing() {
+        label.isEditable = false
+        label.isSelectable = false
+        label.drawsBackground = false
+        label.delegate = nil
     }
 
     func show(loading: Bool) {

@@ -56,6 +56,8 @@ final class Sidebar: FlippedView {
     private var toastTimer: Timer?
 
     private var items: [SidebarItem] = []
+    /// The node being renamed in place, if any.
+    private var renaming: String?
 
     init(browser: BrowserWindow) {
         self.browser = browser
@@ -109,6 +111,14 @@ final class Sidebar: FlippedView {
         addSubview(favorites)
         favorites.onOpen = { [weak self] index in self?.browser.openFavorite(index) }
         favorites.onMenu = { [weak self] node, point in self?.nodeMenu(node, at: point) }
+        favorites.onDrop = { [weak self] id, before in
+            guard let self else { return }
+            browser.moveNode(id, Target(zone: .favorites, beforeID: before))
+        }
+        favorites.onDropTab = { [weak self] uuid, before in
+            guard let self, let tab = browser.all.first(where: { $0.id == uuid }) else { return }
+            browser.pin(tab, Target(zone: .favorites, beforeID: before))
+        }
     }
 
     private func buildBody() {
@@ -217,7 +227,7 @@ final class Sidebar: FlippedView {
     // MARK: - contents
 
     func reload() {
-        let space = store.space
+        let space = browser.space
         spaceTitle.stringValue = space.name.uppercased()
 
         // address bar
@@ -238,7 +248,7 @@ final class Sidebar: FlippedView {
     }
 
     private func rebuildItems() {
-        let space = store.space
+        let space = browser.space
         items = space.pinned.map { SidebarItem(.node($0)) }
         items.append(SidebarItem(.divider))
         items.append(SidebarItem(.newTab))
@@ -299,7 +309,7 @@ final class Sidebar: FlippedView {
     private func rebuildSpaces() {
         footer.subviews.forEach { $0.removeFromSuperview() }
         let spaces = store.allSpaces
-        let active = store.space.id
+        let active = browser.space.id
         var x: CGFloat = 0
         for space in spaces {
             let button = NSButton(frame: NSRect(x: x, y: 4, width: 28, height: 28))
@@ -373,7 +383,7 @@ final class Sidebar: FlippedView {
         menu.addItem(withTitle: "New Incognito Space", action: #selector(newIncognito), keyEquivalent: "").target = self
         let folder = menu.addItem(withTitle: "New Folder", action: #selector(newFolder), keyEquivalent: "")
         folder.target = self
-        folder.isEnabled = !store.space.isIncognito
+        folder.isEnabled = !browser.space.isIncognito
         menu.addItem(.separator())
         menu.addItem(withTitle: "New Tab", action: #selector(newTab), keyEquivalent: "").target = self
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: add.bounds.height), in: add)
@@ -470,13 +480,26 @@ final class Sidebar: FlippedView {
 
     // MARK: - renaming
 
+    /// Renames in place: the row's own label becomes a text field.
     func beginRename(_ id: String) {
-        guard let node = store.node(id) else { return }
-        Task { @MainActor in
-            guard let name = await Dialogs.prompt(
-                "Name", defaultText: node.label, host: nil, window: window
-            ) else { return }
-            browser.rename(id, to: name)
+        guard store.node(id) != nil else { return }
+        renaming = id
+        reload()
+        // The row has to exist before it can be typed in, and reload() only
+        // just asked for one.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let id = self.renaming else { return }
+                guard let row = (0..<self.outline.numberOfRows).first(where: {
+                    (self.outline.item(atRow: $0) as? SidebarItem)?.node?.id == id
+                }) else {
+                    self.renaming = nil
+                    return
+                }
+                self.outline.scrollRowToVisible(row)
+                (self.outline.view(atColumn: 0, row: row, makeIfNecessary: true) as? Row)?
+                    .beginEditing(id, delegate: self)
+            }
         }
     }
 
@@ -529,10 +552,10 @@ final class Sidebar: FlippedView {
             item("Delete Folder", #selector(menuDelete))
         } else {
             item("Open", #selector(menuOpen))
-            if !store.isFavorite(node.id) { item("Rename…", #selector(menuRename)) }
+            if !store.isFavorite(node.id, in: browser.space) { item("Rename…", #selector(menuRename)) }
             item("Copy Link", #selector(menuCopyLink))
             menu.addItem(.separator())
-            if store.isFavorite(node.id) {
+            if store.isFavorite(node.id, in: browser.space) {
                 item("Move to Pinned", #selector(menuToPinned))
             } else {
                 item("Add to Favorites", #selector(menuToFavorites))
@@ -602,6 +625,31 @@ final class Sidebar: FlippedView {
 }
 
 // MARK: - the tree
+
+extension Sidebar: NSTextFieldDelegate {
+    func controlTextDidEndEditing(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField,
+              let id = field.identifier?.rawValue else { return }
+        let typed = field.stringValue
+        renaming = nil
+        (field.superview as? Row)?.endEditing()
+        // An empty name keeps the old one, as the dialog did.
+        if !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            browser.rename(id, to: typed)
+        } else {
+            reload()
+        }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard selector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+        renaming = nil
+        (control as? NSTextField)?.identifier = nil
+        window?.makeFirstResponder(outline)
+        reload()
+        return true
+    }
+}
 
 extension Sidebar: NSOutlineViewDataSource {
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
@@ -676,8 +724,8 @@ extension Sidebar: NSOutlineViewDataSource {
         }
 
         if dragged.hasPrefix("tab:"), let uuid = UUID(uuidString: String(dragged.dropFirst("tab:".count))) {
-            guard let tab = browser.looseTabs(in: store.space).first(where: { $0.id == uuid })
-                ?? browser.tabs(in: store.space).first(where: { $0.id == uuid }) else { return false }
+            guard let tab = browser.looseTabs(in: browser.space).first(where: { $0.id == uuid })
+                ?? browser.tabs(in: browser.space).first(where: { $0.id == uuid }) else { return false }
             // Dropped into the pinned area: it becomes a bookmark.
             let intoPinned = parent != nil || (index >= 0 && index <= (items.firstIndex {
                 if case .divider = $0.kind { return true }; return false
@@ -782,7 +830,7 @@ extension Sidebar: NSMenuDelegate {
         guard row >= 0, let item = outline.item(atRow: row) as? SidebarItem else {
             let folder = menu.addItem(withTitle: "New Folder", action: #selector(newFolder), keyEquivalent: "")
             folder.target = self
-            folder.isEnabled = !store.space.isIncognito
+            folder.isEnabled = !browser.space.isIncognito
             return
         }
         switch item.kind {
@@ -816,17 +864,32 @@ extension Sidebar: NSMenuDelegate {
 
 @MainActor
 final class FavoritesGrid: FlippedView {
+    static let dragType = NSPasteboard.PasteboardType("app.myarc.sidebar.item")
+
     var onOpen: ((Int) -> Void)?
     var onMenu: ((Node, NSPoint) -> Void)?
+    /// A bookmark dropped here: move it in before `beforeID`, or to the end.
+    var onDrop: ((_ nodeID: String, _ beforeID: String?) -> Void)?
+    /// A tab dropped here becomes a favorite.
+    var onDropTab: ((_ tabID: UUID, _ beforeID: String?) -> Void)?
 
     private var nodes: [Node] = []
     private var activeID: String?
     private let tile: CGFloat = 56
     private let spacing: CGFloat = 6
+    /// Where the tile would land, while something is being dragged over.
+    private var insertion: Int?
 
     /// Set when the tiles have to be made again, rather than just moved.
     private var stale = true
     private var builtWidth: CGFloat = -1
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([FavoritesGrid.dragType])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 
     func show(_ nodes: [Node], active: String?) {
         self.nodes = nodes
@@ -856,6 +919,7 @@ final class FavoritesGrid: FlippedView {
             )
             let button = FavoriteTile(frame: frame)
             button.node = node
+            button.onDragOut = { [weak self] tile in self?.beginDrag(tile) }
             button.isActive = node.id == activeID
             button.tag = index
             button.target = self
@@ -877,8 +941,108 @@ final class FavoritesGrid: FlippedView {
         rebuild()
     }
 
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let insertion else { return }
+        let columns = self.columns
+        let row = insertion / columns
+        let column = insertion % columns
+        let x = CGFloat(column) * (tile + spacing) - spacing / 2
+        let y = CGFloat(row) * (tile + spacing)
+        Theme.accentRing.setFill()
+        NSBezierPath(
+            roundedRect: NSRect(x: max(0, x), y: y, width: 2, height: tile),
+            xRadius: 1, yRadius: 1
+        ).fill()
+    }
+
+    private var columns: Int {
+        max(1, Int((bounds.width + spacing) / (tile + spacing)))
+    }
+
+    /// The slot a point falls nearest: the gap before a tile, so dropping
+    /// between two is unambiguous.
+    private func slot(at point: NSPoint) -> Int {
+        let columns = self.columns
+        let row = max(0, Int(point.y / (tile + spacing)))
+        let acrossExact = (point.x + spacing / 2) / (tile + spacing)
+        let column = max(0, min(columns, Int(acrossExact.rounded())))
+        return min(nodes.count, row * columns + column)
+    }
+
+    // MARK: - taking a drop
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        update(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        update(sender)
+    }
+
+    private func update(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard let dragged = sender.draggingPasteboard.string(forType: FavoritesGrid.dragType),
+              !dragged.hasPrefix("folder:") // a folder is not a favorite
+        else { return [] }
+        insertion = slot(at: convert(sender.draggingLocation, from: nil))
+        needsDisplay = true
+        return .move
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        insertion = nil
+        needsDisplay = true
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        defer {
+            insertion = nil
+            needsDisplay = true
+        }
+        guard let dragged = sender.draggingPasteboard.string(forType: FavoritesGrid.dragType) else { return false }
+        let at = slot(at: convert(sender.draggingLocation, from: nil))
+
+        if dragged.hasPrefix("node:") {
+            let id = String(dragged.dropFirst("node:".count))
+            // Dropping a tile on its own place, or just after it, is no move.
+            var before = nodes[safe: at]?.id
+            if let from = nodes.firstIndex(where: { $0.id == id }) {
+                if at == from || at == from + 1 { return false }
+                // Taking it out shifts everything after it back by one, so
+                // the tile to land before is the one now at that index.
+                if at > from { before = nodes[safe: at]?.id }
+            }
+            onDrop?(id, before)
+            return true
+        }
+        if dragged.hasPrefix("tab:"), let uuid = UUID(uuidString: String(dragged.dropFirst("tab:".count))) {
+            onDropTab?(uuid, nodes[safe: at]?.id)
+            return true
+        }
+        return false
+    }
+
     @objc private func hit(_ sender: NSButton) {
         onOpen?(sender.tag)
+    }
+
+    /// Lifts a tile off the grid, with the tile itself as the picture.
+    private func beginDrag(_ tile: FavoriteTile) {
+        guard let node = tile.node, let event = NSApp.currentEvent else { return }
+        let entry = NSPasteboardItem()
+        entry.setString("node:" + node.id, forType: FavoritesGrid.dragType)
+        let item = NSDraggingItem(pasteboardWriter: entry)
+        item.setDraggingFrame(tile.frame, contents: tile.picture())
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+}
+
+extension FavoritesGrid: NSDraggingSource {
+    func draggingSession(
+        _ session: NSDraggingSession,
+        sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        context == .withinApplication ? .move : []
     }
 }
 
@@ -887,6 +1051,7 @@ final class FavoriteTile: NSButton {
     var node: Node? { didSet { refresh() } }
     var isActive = false { didSet { refresh() } }
     var onMenu: ((NSPoint) -> Void)?
+    var onDragOut: ((FavoriteTile) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -914,6 +1079,36 @@ final class FavoriteTile: NSButton {
 
     override func rightMouseDown(with event: NSEvent) {
         onMenu?(convert(event.locationInWindow, from: nil))
+    }
+
+    /// A press that travels turns into a drag; one that doesn't is a click,
+    /// which NSButton handles as usual.
+    override func mouseDown(with event: NSEvent) {
+        let start = event.locationInWindow
+        var dragging = false
+        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if next.type == .leftMouseUp { break }
+            let moved = hypot(next.locationInWindow.x - start.x, next.locationInWindow.y - start.y)
+            if moved > 4 {
+                dragging = true
+                break
+            }
+        }
+        if dragging {
+            onDragOut?(self)
+        } else {
+            // Replay the click the ordinary way.
+            super.mouseDown(with: event)
+        }
+    }
+
+    /// What the pointer carries while dragging: a picture of the tile.
+    func picture() -> NSImage {
+        let image = NSImage(size: bounds.size)
+        image.lockFocus()
+        if let context = NSGraphicsContext.current?.cgContext { layer?.render(in: context) }
+        image.unlockFocus()
+        return image
     }
 }
 

@@ -220,7 +220,7 @@ final class Store {
         return nil
     }
 
-    func isFavorite(_ id: String) -> Bool {
+    func isFavorite(_ id: String, in space: Space) -> Bool {
         space.favorites.contains { $0.id == id }
     }
 
@@ -230,7 +230,7 @@ final class Store {
     }
 
     @discardableResult
-    func insert(_ node: Node, _ target: Target) -> Bool {
+    func insert(_ node: Node, _ target: Target, in space: Space) -> Bool {
         if target.zone == .favorites {
             guard !node.isFolder else { return false } // favorites are a flat grid
             place(node, in: &space.favorites, before: target.beforeID)
@@ -253,13 +253,13 @@ final class Store {
     }
 
     @discardableResult
-    func move(_ id: String, _ target: Target) -> Bool {
+    func move(_ id: String, _ target: Target, in space: Space) -> Bool {
         guard id != target.beforeID, let node = self.node(id) else { return false }
         // A folder can't be dropped inside itself.
         if node.isFolder, let parentID = target.parentID, parentID == id || node.contains(parentID) { return false }
         guard remove(id) != nil else { return false }
-        if insert(node, target) { return true }
-        insert(node, Target(zone: .pinned)) // put it back somewhere rather than lose it
+        if insert(node, target, in: space) { return true }
+        insert(node, Target(zone: .pinned), in: space) // put it back rather than lose it
         return false
     }
 
