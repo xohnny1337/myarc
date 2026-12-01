@@ -4,7 +4,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var store: Store!
     private var histories: Histories!
-    private var browser: BrowserWindow?
+    private var windows: [BrowserWindow] = []
     private var menu: MainMenu!
     private var favoritesSignature = ""
 
@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store = Store(file: Paths.bookmarks)
         histories = Histories()
         Permissions.shared.store = store
-        Permissions.shared.window = { [weak self] in self?.browser?.window }
+        Permissions.shared.window = { [weak self] in self?.front?.window }
 
         // The blocker is compiled before the first page loads, so the first
         // requests of a launch are filtered too.
@@ -26,8 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu = MainMenu(app: self)
         refreshMenu()
 
-        browser = BrowserWindow(store: store, histories: histories)
-        for url in pending { browser?.openFromOS(url) }
+        // Every window the last quit left open comes back.
+        let saved = SessionFile.read()?.windows ?? []
+        for entry in saved { open(restoring: entry) }
+        if windows.isEmpty { open() }
+
+        for url in pending { front?.openFromOS(url) }
         pending = []
 
         // URLs on the command line open as tabs: handy for trying pages
@@ -39,45 +43,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard argument.hasPrefix("http://") || argument.hasPrefix("https://"),
                   let url = URL(string: argument) else { continue }
             if split, opened > 0 {
-                browser?.createTab(url.absoluteString, inNewPane: true)
+                front?.createTab(url.absoluteString, inNewPane: true)
             } else {
-                browser?.openFromOS(url)
+                front?.openFromOS(url)
             }
             opened += 1
         }
 
-        Updater.shared.start { [weak self] message in self?.browser?.notify(message) }
+        Updater.shared.start { [weak self] message in self?.front?.notify(message) }
+        if CommandLine.arguments.contains("--newwindow") {
+            open().window?.makeKeyAndOrderFront(nil)
+        }
         takeSnapshotIfAsked()
         runSelfTestIfAsked()
 
+        // The menus follow whichever window is in front, and so do
+        // extensions asking which window is current.
         NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshMenu() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshMenu()
+                Extensions.shared.focused(window: self.front)
+            }
         }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
-        browser?.saveSession()
+        saveSession()
         histories?.saveAll()
         store?.save()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if browser?.window == nil {
-            browser = BrowserWindow(store: store, histories: histories)
-        } else {
-            browser?.window?.makeKeyAndOrderFront(nil)
-        }
+        if windows.isEmpty { open() } else { front?.window?.makeKeyAndOrderFront(nil) }
         return true
+    }
+
+    // MARK: - windows
+
+    /// The window the menus act on: the one in front, else the last used.
+    private var front: BrowserWindow? {
+        windows.first { $0.window?.isKeyWindow == true } ?? windows.last
+    }
+
+    @discardableResult
+    func open(restoring: SavedWindow? = nil, spaceID: String? = nil) -> BrowserWindow {
+        let made = BrowserWindow(
+            store: store, histories: histories, spaceID: spaceID, restoring: restoring
+        )
+        made.onClosed = { [weak self] closed in
+            self?.windows.removeAll { $0 === closed }
+            self?.saveSession()
+        }
+        made.onSaveSession = { [weak self] in self?.saveSession() }
+        windows.append(made)
+        // A second window shouldn't land exactly on the first.
+        if restoring == nil, windows.count > 1, let box = made.window {
+            box.setFrameOrigin(box.frame.origin.applying(
+                CGAffineTransform(translationX: 28 * CGFloat(windows.count - 1), y: -28 * CGFloat(windows.count - 1))
+            ))
+        }
+        return made
+    }
+
+    /// One file for every window, written whenever any of them changes.
+    func saveSession() {
+        let open = windows.compactMap { $0.sessionSnapshot() }
+        guard !open.isEmpty || !windows.isEmpty else { return }
+        SessionFile.write(SavedSession(windows: open))
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
-            if let browser, browser.window != nil {
-                browser.openFromOS(url)
+            if let front, front.window != nil {
+                front.openFromOS(url)
             } else {
                 pending.append(url)
             }
@@ -87,7 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The Bookmarks menu lists the first nine favorites, so it's rebuilt
     /// when they change.
     func refreshMenu() {
-        let favorites = store.space.favorites
+        let favorites = (front?.space ?? store.space).favorites
         let signature = favorites.prefix(9).map { "\($0.id):\($0.label)" }.joined(separator: "|")
         guard signature != favoritesSignature || NSApp.mainMenu == nil else { return }
         favoritesSignature = signature
@@ -96,8 +139,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - menu actions
 
-    private var window: BrowserWindow? { browser }
+    private var window: BrowserWindow? { front }
 
+    @objc func newWindow() { open().window?.makeKeyAndOrderFront(nil) }
     @objc func newTab() { window?.showCommandBar(newTab: true) }
     @objc func openLocation() { window?.showCommandBar(newTab: false) }
     @objc func newIncognito() { window?.openIncognito() }
@@ -158,7 +202,7 @@ extension AppDelegate {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             MainActor.assumeIsolated {
-                guard let window = self?.browser?.window, let view = window.contentView else {
+                guard let window = self?.front?.window, let view = window.contentView else {
                     print("snapshot: no window")
                     NSApp.terminate(nil)
                     return
@@ -212,7 +256,7 @@ extension AppDelegate {
 
             if let trouble = Shield.shared.trouble { print("built-in list trouble:   \(trouble)") }
 
-            guard let browser else { return NSApp.terminate(nil) }
+            guard let browser = front else { return NSApp.terminate(nil) }
             let tab = browser.createTab("https://example.com")
             try? await Task.sleep(for: .seconds(3))
 
@@ -224,10 +268,47 @@ extension AppDelegate {
             print("control script:          \(controlLoaded ? "loaded" : "did not load")")
             print("tracker script:          \(trackerLoaded ? "LOADED — not blocked" : "blocked")")
 
-            let works = controlLoaded && !trackerLoaded
-            print(works
-                ? "RESULT: blocking works — the tracker is stopped before the request leaves."
-                : "RESULT: inconclusive — control=\(controlLoaded), tracker=\(trackerLoaded)")
+            let blocks = controlLoaded && !trackerLoaded
+            print(blocks
+                ? "blocking:                works — the tracker is stopped before the request leaves"
+                : "blocking:                INCONCLUSIVE (control=\(controlLoaded), tracker=\(trackerLoaded))")
+
+            // --- a second window, showing a space of its own ---------------
+            print("")
+            let second = open()
+            try? await Task.sleep(for: .seconds(1))
+            print("windows open:            \(windows.count)")
+            print("windows extensions see:  \(Extensions.shared.windows.count)")
+
+            var spacesApart = true
+            if store.data.spaces.count > 1 {
+                let other = store.data.spaces.first { $0.id != browser.space.id }!
+                second.switchSpace(other.id)
+                spacesApart = browser.space.id != second.space.id
+                print("window 1 space:          \(browser.space.name)")
+                print("window 2 space:          \(second.space.name)")
+            } else {
+                print("only one space, so the two windows can't differ")
+            }
+
+            // A tab in the second window must not show up in the first.
+            second.createTab("https://example.org")
+            try? await Task.sleep(for: .seconds(1))
+            let leaked = browser.all.contains { $0.url.contains("example.org") }
+            print("tabs stay in their window: \(leaked ? "NO — leaked" : "yes")")
+
+            saveSession()
+            let written = SessionFile.read()?.windows.count ?? 0
+            print("windows in session.json: \(written)")
+
+            let multi = windows.count == 2 && Extensions.shared.windows.count == 2
+                && spacesApart && !leaked && written == 2
+            print(multi
+                ? "windows:                 work — two windows, their own spaces and tabs"
+                : "windows:                 FAILED")
+
+            print("")
+            print(blocks && multi ? "RESULT: pass" : "RESULT: fail")
             NSApp.terminate(nil)
         }
     }

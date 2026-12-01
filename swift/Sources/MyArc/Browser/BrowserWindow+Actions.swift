@@ -68,7 +68,7 @@ extension BrowserWindow {
     func clearHistory() {
         Task { @MainActor in
             let answer = await Dialogs.ask(
-                message: "Clear browsing history in “\(store.space.name)”?",
+                message: "Clear browsing history in “\(space.name)”?",
                 detail: "Choose how far back. Cleared pages stop showing up in the command bar. Other spaces, bookmarks and open tabs are kept.",
                 buttons: ["Last 24 Hours", "Last 7 Days", "All History", "Cancel"],
                 window: window
@@ -93,7 +93,7 @@ extension BrowserWindow {
     }
 
     func clearBrowsingData() {
-        let space = store.space
+        let space = self.space
         Task { @MainActor in
             let answer = await Dialogs.ask(
                 message: "Clear browsing data in “\(space.name)”?",

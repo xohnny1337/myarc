@@ -16,8 +16,22 @@ final class Extensions {
     let controller: WKWebExtensionController
     /// Loaded extensions, by folder id.
     private(set) var contexts: [String: WKWebExtensionContext] = [:]
-    /// The window the adapters answer with. One window for now.
-    weak var window: BrowserWindow?
+    /// Every open window, in the order they were opened. Extensions ask
+    /// what windows exist, so this has to be all of them.
+    private var openWindows: [WeakWindow] = []
+
+    private struct WeakWindow {
+        weak var window: BrowserWindow?
+    }
+
+    var windows: [BrowserWindow] {
+        openWindows.compactMap(\.window)
+    }
+
+    /// The window an extension means by "the current one".
+    var frontWindow: BrowserWindow? {
+        windows.first { $0.window?.isKeyWindow == true } ?? windows.first
+    }
 
     struct Installed: Identifiable {
         var id: String
@@ -94,13 +108,13 @@ final class Extensions {
             try controller.load(context)
             contexts[id] = context
             trouble.removeValue(forKey: id)
-            // Tell it about the window and tabs that already exist.
-            if let window {
+            // Tell it about the windows and tabs that already exist.
+            for window in windows {
                 context.didOpenWindow(window)
-                context.didFocusWindow(window)
-                for tab in window.tabs(in: window.store.space) { context.didOpenTab(tab) }
+                for tab in window.tabs(in: window.space) { context.didOpenTab(tab) }
                 if let front = window.activeTab { context.didActivateTab(front, previousActiveTab: nil) }
             }
+            if let front = frontWindow { context.didFocusWindow(front) }
             return true
         } catch {
             trouble[id] = error.localizedDescription
@@ -178,6 +192,27 @@ final class Extensions {
     }
 
     // MARK: - telling WebKit what changed
+
+    func opened(window: BrowserWindow) {
+        openWindows.removeAll { $0.window == nil || $0.window === window }
+        openWindows.append(WeakWindow(window: window))
+        controller.didOpenWindow(window)
+        contexts.values.forEach { $0.didOpenWindow(window) }
+    }
+
+    func focused(window: BrowserWindow?) {
+        controller.didFocusWindow(window)
+        contexts.values.forEach { $0.didFocusWindow(window) }
+    }
+
+    func closing(window: BrowserWindow, tabs: [Tab]) {
+        for tab in tabs {
+            contexts.values.forEach { $0.didCloseTab(tab, windowIsClosing: true) }
+        }
+        controller.didCloseWindow(window)
+        contexts.values.forEach { $0.didCloseWindow(window) }
+        openWindows.removeAll { $0.window == nil || $0.window === window }
+    }
 
     func opened(_ tab: Tab) {
         contexts.values.forEach { $0.didOpenTab(tab) }
@@ -261,7 +296,7 @@ extension Tab: WKWebExtensionTab {
 
 extension BrowserWindow: WKWebExtensionWindow {
     func tabs(for context: WKWebExtensionContext) -> [any WKWebExtensionTab] {
-        tabs(in: store.space)
+        tabs(in: space)
     }
 
     func activeTab(for context: WKWebExtensionContext) -> (any WKWebExtensionTab)? {
@@ -280,7 +315,7 @@ extension BrowserWindow: WKWebExtensionWindow {
     }
 
     func isPrivate(for context: WKWebExtensionContext) -> Bool {
-        store.space.isIncognito
+        space.isIncognito
     }
 
     func frame(for context: WKWebExtensionContext) -> CGRect {

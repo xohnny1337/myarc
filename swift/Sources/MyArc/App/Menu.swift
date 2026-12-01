@@ -37,6 +37,7 @@ final class MainMenu {
 
         // File
         let file = NSMenu()
+        item(file, "New Window", #selector(AppDelegate.newWindow), "n")
         item(file, "New Tab", #selector(AppDelegate.newTab), "t")
         item(file, "Open Location", #selector(AppDelegate.openLocation), "l")
         item(file, "New Incognito Space", #selector(AppDelegate.newIncognito), "n", [.command, .shift])
