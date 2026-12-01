@@ -3,10 +3,13 @@ name: CI
 # Runs on every pull request, so a dependency bump can't reach main (and
 # therefore a release, and therefore everyone's auto-update) without the app
 # being built and booted first.
+# Pull requests only. Running this on pushes to main too meant every push
+# launched two macOS jobs (this and the release build) competing for the same
+# scarce macOS runner pool, which is what made this job sit unassigned for
+# 15 minutes and fail. The release workflow builds and launches the app on
+# main anyway, so the cover is the same.
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
