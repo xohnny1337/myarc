@@ -239,7 +239,9 @@ final class Extensions {
 // actually install need.
 
 extension Tab: WKWebExtensionTab {
-    func webView(for context: WKWebExtensionContext) -> WKWebView? { webView }
+    // `loaded`, not `webView`: an extension walking the tab list must not
+    // build a page for every discarded tab it passes.
+    func webView(for context: WKWebExtensionContext) -> WKWebView? { loaded }
 
     func url(for context: WKWebExtensionContext) -> URL? { URL(string: url) }
 
@@ -283,12 +285,12 @@ extension Tab: WKWebExtensionTab {
         owner?.pin(self, Target(zone: .pinned))
     }
 
-    func size(for context: WKWebExtensionContext) -> CGSize { webView.bounds.size }
+    func size(for context: WKWebExtensionContext) -> CGSize { loaded?.bounds.size ?? .zero }
 
-    func zoomFactor(for context: WKWebExtensionContext) -> Double { Double(webView.pageZoom) }
+    func zoomFactor(for context: WKWebExtensionContext) -> Double { Double(loaded?.pageZoom ?? 1) }
 
     func setZoomFactor(_ zoomFactor: Double, for context: WKWebExtensionContext) async throws {
-        webView.pageZoom = CGFloat(zoomFactor)
+        loaded?.pageZoom = CGFloat(zoomFactor)
     }
 
     func shouldGrantPermissionsOnUserGesture(for context: WKWebExtensionContext) -> Bool { true }

@@ -35,11 +35,27 @@ enum Icons {
 }
 
 /// Site icons, kept in memory and on disk so a restart doesn't refetch them.
+///
+/// A site's icon file is often far larger than the 16 points it is drawn at
+/// — 512×512 PNGs are common — so what is kept is a redrawn copy at the
+/// size the sidebar uses, not the file. The cache is an NSCache with a cost
+/// limit, so a long session with hundreds of sites in it gives the icons
+/// back rather than keeping every one for ever.
 @MainActor
 final class Favicons {
     static let shared = Favicons()
 
-    private var cache: [String: NSImage] = [:]
+    /// 16 points, drawn for a 2× screen.
+    private static let side: CGFloat = 32
+    /// Roughly 500 icons at 32×32 RGBA.
+    private static let budget = 2 * 1024 * 1024
+
+    private let cache: NSCache<NSString, NSImage> = {
+        let made = NSCache<NSString, NSImage>()
+        made.countLimit = 600
+        made.totalCostLimit = Favicons.budget
+        return made
+    }()
     private var running: Set<String> = []
 
     private var folder: URL { Paths.favicons }
@@ -47,16 +63,39 @@ final class Favicons {
     /// The icon for this URL if it's to hand, else nil and `then` later.
     func icon(_ url: String?, then: @escaping (NSImage) -> Void) -> NSImage? {
         guard let url, !url.isEmpty else { return nil }
-        if let found = cache[url] { return found }
+        if let found = cache.object(forKey: url as NSString) { return found }
 
         let file = folder.appendingPathComponent(key(url))
         if let data = try? Data(contentsOf: file), let image = NSImage(data: data) {
-            image.size = NSSize(width: 16, height: 16)
-            cache[url] = image
-            return image
+            let small = Favicons.shrink(image)
+            keep(small, for: url)
+            return small
         }
         fetch(url, then: then)
         return nil
+    }
+
+    /// Everything the cache was holding, under memory pressure. The files
+    /// are still on disk, so the rows fill in again as they are drawn.
+    func drop() {
+        cache.removeAllObjects()
+    }
+
+    private func keep(_ image: NSImage, for url: String) {
+        let side = Int(Favicons.side)
+        cache.setObject(image, forKey: url as NSString, cost: side * side * 4)
+    }
+
+    /// A fresh bitmap at icon size, so a 512-pixel PNG doesn't sit in
+    /// memory to be drawn into sixteen points.
+    private static func shrink(_ image: NSImage) -> NSImage {
+        let box = NSSize(width: side, height: side)
+        let small = NSImage(size: box, flipped: false) { rect in
+            image.draw(in: rect, from: .zero, operation: .copy, fraction: 1)
+            return true
+        }
+        small.size = NSSize(width: 16, height: 16)
+        return small
     }
 
     private func fetch(_ url: String, then: @escaping (NSImage) -> Void) {
@@ -70,11 +109,11 @@ final class Favicons {
                   let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   !data.isEmpty, let image = NSImage(data: data), image.isValid
             else { return }
-            image.size = NSSize(width: 16, height: 16)
-            cache[url] = image
+            let small = Favicons.shrink(image)
+            keep(small, for: url)
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try? data.write(to: folder.appendingPathComponent(key(url)))
-            then(image)
+            then(small)
         }
     }
 

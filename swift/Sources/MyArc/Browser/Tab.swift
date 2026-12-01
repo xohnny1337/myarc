@@ -6,8 +6,12 @@ import WebKit
 // is switched on and off per site. The website data store comes from the
 // space, which is what keeps profiles apart.
 //
-// A restored tab is asleep: it is listed, with its saved title and icon, and
-// loads nothing until it's opened.
+// The web view is the expensive part — a WebContent process of its own,
+// tens to hundreds of megabytes once there is a real page in it — so a tab
+// only has one while it is being looked at. A tab that has never been
+// opened has never built one; a tab left alone long enough has had its
+// taken away again. Either way the sidebar still has the title, the icon
+// and the URL, because those live here and not in WebKit.
 
 @MainActor
 final class Tab: NSObject, Identifiable {
@@ -17,16 +21,25 @@ final class Tab: NSObject, Identifiable {
     /// The window showing this tab. Extensions ask for it by name.
     weak var owner: BrowserWindow?
 
-    private(set) var webView: WKWebView!
+    /// The space's profile, kept so a discarded tab can build its web view
+    /// again on the same data store.
+    private let space: Space
+
+    /// Nil whenever the tab has no page: never opened, or discarded.
+    private var live: WKWebView?
     let controller = WKUserContentController()
 
     var url: String
     var title: String = ""
     var favicon: String?
     var loading = false
-    /// Set while the tab is asleep: the page it will load when opened.
+    /// Set while the tab has no page: what it will load when opened.
     var pendingURL: String?
-    var isAsleep: Bool { pendingURL != nil }
+    var isAsleep: Bool { live == nil }
+    var isLive: Bool { live != nil }
+
+    /// When the tab was last in front. The reaper sorts by this.
+    private(set) var lastUsed = Date()
 
     /// Fires whenever anything the sidebar shows has changed.
     var onChange: ((Tab) -> Void)?
@@ -42,10 +55,30 @@ final class Tab: NSObject, Identifiable {
 
     init(url: String, space: Space, bookmarkID: String? = nil, restore: SavedTab? = nil) {
         self.spaceID = space.id
+        self.space = space
         self.bookmarkID = bookmarkID
         self.url = url
         super.init()
 
+        if let restore {
+            title = restore.title ?? ""
+            favicon = restore.favicon
+            pendingURL = url
+        }
+    }
+
+    // MARK: - the web view
+
+    /// The page. Asking for it builds one if the tab hasn't got one, so
+    /// anything that only wants to know *whether* there is a page should
+    /// read `isLive` or reach for `loaded` instead.
+    var webView: WKWebView { live ?? build() }
+
+    /// The page if there is one, and nil rather than a new one if not.
+    var loaded: WKWebView? { live }
+
+    @discardableResult
+    private func build() -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = Profiles.store(for: space)
         configuration.userContentController = controller
@@ -58,44 +91,89 @@ final class Tab: NSObject, Identifiable {
         configuration.applicationNameForUserAgent = "Version/26.0 Safari/605.1.15"
         Extensions.shared.attach(to: configuration)
 
-        webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.allowsBackForwardNavigationGestures = true // two-finger swipe, free
-        webView.allowsMagnification = true
-        webView.isInspectable = true // Web Inspector, when Developer Mode is on
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        view.navigationDelegate = self
+        view.uiDelegate = self
+        view.allowsBackForwardNavigationGestures = true // two-finger swipe, free
+        view.allowsMagnification = true
+        view.isInspectable = true // Web Inspector, when Developer Mode is on
         // What shows past the end of a short page, and behind one that hasn't
         // painted yet: white, so a load doesn't flash black.
-        webView.underPageBackgroundColor = .white
-        webView.wantsLayer = true
-        webView.layer?.cornerRadius = Theme.radius
-        webView.layer?.cornerCurve = .continuous
-        webView.layer?.masksToBounds = true
+        view.underPageBackgroundColor = .white
+        view.wantsLayer = true
+        view.layer?.cornerRadius = Theme.radius
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
 
+        live = view
         Shield.shared.tune(controller, host: Address.host(of: url))
         watch()
-
-        if let restore {
-            title = restore.title ?? ""
-            favicon = restore.favicon
-            pendingURL = url
-        }
+        return view
     }
 
-    /// Loads the page. A sleeping tab wakes here.
+    /// Loads the page. A tab with no page builds one here.
     func wake() {
-        guard let pending = pendingURL, let target = URL(string: pending) else { return }
+        lastUsed = Date()
+        guard let pending = pendingURL else { return }
         pendingURL = nil
         loading = true
+        let view = webView
+        // Where the page was when it was taken away: scroll position, form
+        // contents and the whole back/forward list. Setting it starts the
+        // load, so there is nothing else to ask for.
+        if let state = TabState.read(id) {
+            view.interactionState = state
+            TabState.forget(id)
+            url = view.url?.absoluteString ?? pending
+            return
+        }
+        guard let target = URL(string: pending) else { return }
         load(target)
     }
 
+    /// Takes the page away and keeps the tab. The reaper calls this; so does
+    /// the memory-pressure source. A tab that is on screen is never given to
+    /// either, so this does not check for that.
+    func unload() {
+        guard let view = live else { return }
+        if let state = view.interactionState as? Data {
+            TabState.write(state, for: id)
+        }
+        pendingURL = view.url?.absoluteString ?? url
+        observers.forEach { $0.invalidate() }
+        observers = []
+        view.stopLoading()
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+        view.removeFromSuperview()
+        live = nil
+        loading = false
+        onChange?(self)
+    }
+
+    /// Whether this tab is a candidate for the reaper: it has a page, it has
+    /// been left alone, and nothing is coming out of it.
+    func isIdle(for interval: TimeInterval) -> Bool {
+        isLive && Date().timeIntervalSince(lastUsed) >= interval
+    }
+
+    /// Audio, video, the camera or the microphone. Taking the page away from
+    /// a tab doing any of those would be noticed.
+    func isBusy() async -> Bool {
+        guard let view = live else { return false }
+        if view.cameraCaptureState != .none || view.microphoneCaptureState != .none { return true }
+        return await view.requestMediaPlaybackState() == .playing
+    }
+
     func load(_ target: URL) {
+        lastUsed = Date()
         url = target.absoluteString
+        pendingURL = nil
+        let view = webView
         Shield.shared.tune(controller, host: Address.host(of: target))
         Shield.shared.whenReady { [weak self] in
-            guard let self else { return }
-            self.webView.load(URLRequest(url: target))
+            guard self != nil else { return }
+            view.load(URLRequest(url: target))
         }
     }
 
@@ -110,36 +188,41 @@ final class Tab: NSObject, Identifiable {
         return pretty.isEmpty ? url : pretty
     }
 
-    var canGoBack: Bool { webView.canGoBack }
-    var canGoForward: Bool { webView.canGoForward }
+    var canGoBack: Bool { live?.canGoBack ?? false }
+    var canGoForward: Bool { live?.canGoForward ?? false }
 
-    func goBack() { webView.goBack() }
-    func goForward() { webView.goForward() }
-    func reload() { webView.reload() }
-    func hardReload() { webView.reloadFromOrigin() }
-    func stop() { webView.stopLoading() }
+    func goBack() { live?.goBack() }
+    func goForward() { live?.goForward() }
+    /// Reloading a tab that has no page is the same as opening it.
+    func reload() { if isAsleep { wake() } else { live?.reload() } }
+    func hardReload() { if isAsleep { wake() } else { live?.reloadFromOrigin() } }
+    func stop() { live?.stopLoading() }
 
     func close() {
         observers.forEach { $0.invalidate() }
         observers = []
-        webView.stopLoading()
-        webView.navigationDelegate = nil
-        webView.uiDelegate = nil
-        webView.removeFromSuperview()
+        TabState.forget(id)
+        guard let view = live else { return }
+        view.stopLoading()
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+        view.removeFromSuperview()
+        live = nil
     }
 
     // MARK: - keeping the sidebar in step
 
     private func watch() {
+        guard let view = live else { return }
         observers = [
-            webView.observe(\.title, options: [.new]) { [weak self] view, _ in
+            view.observe(\.title, options: [.new]) { [weak self] view, _ in
                 MainActor.assumeIsolated {
                     guard let self, let title = view.title, title != self.title else { return }
                     self.title = title
                     self.onChange?(self)
                 }
             },
-            webView.observe(\.url, options: [.new]) { [weak self] view, _ in
+            view.observe(\.url, options: [.new]) { [weak self] view, _ in
                 MainActor.assumeIsolated {
                     guard let self, let next = view.url?.absoluteString, next != self.url else { return }
                     self.url = next
@@ -148,7 +231,7 @@ final class Tab: NSObject, Identifiable {
                     self.onChange?(self)
                 }
             },
-            webView.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
+            view.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.loading = view.isLoading
@@ -168,7 +251,7 @@ final class Tab: NSObject, Identifiable {
           return best ? best.href : null;
         })()
         """
-        webView.evaluateJavaScript(script) { [weak self] value, _ in
+        live?.evaluateJavaScript(script) { [weak self] value, _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let found = value as? String

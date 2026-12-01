@@ -34,6 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for url in pending { front?.openFromOS(url) }
         pending = []
 
+        startReaper()
+
         // URLs on the command line open as tabs: handy for trying pages
         // without clicking, and for the smoke test. With --split they open
         // side by side instead of on top of each other.
@@ -81,6 +83,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         if windows.isEmpty { open() } else { front?.window?.makeKeyAndOrderFront(nil) }
         return true
+    }
+
+    // MARK: - memory
+
+    /// Tab ids don't survive a quit, so last run's page state is of no
+    /// use to anyone; then the reaper takes over for this run.
+    private func startReaper() {
+        TabState.clear()
+        let reaper = Reaper.shared
+        reaper.idleMinutes = store.data.tabUnloadMinutes ?? Reaper.defaultIdleMinutes
+        reaper.allTabs = { [weak self] in self?.windows.flatMap(\.all) ?? [] }
+        reaper.onScreen = { [weak self] in
+            guard let self else { return [] }
+            return self.windows.reduce(into: Set<UUID>()) { $0.formUnion($1.showing) }
+        }
+        reaper.onSwept = { [weak self] in self?.windows.forEach { $0.refresh() } }
+        reaper.start()
     }
 
     // MARK: - windows
@@ -292,9 +311,11 @@ extension AppDelegate {
             }
 
             // A tab in the second window must not show up in the first.
-            second.createTab("https://example.org")
+            // By identity, not by address: a restored session can hold a tab
+            // on the same page, and matching the URL mistook that for a leak.
+            let elsewhere = second.createTab("https://example.org")
             try? await Task.sleep(for: .seconds(1))
-            let leaked = browser.all.contains { $0.url.contains("example.org") }
+            let leaked = browser.all.contains { $0 === elsewhere }
             print("tabs stay in their window: \(leaked ? "NO — leaked" : "yes")")
 
             saveSession()
@@ -307,8 +328,48 @@ extension AppDelegate {
                 ? "windows:                 work — two windows, their own spaces and tabs"
                 : "windows:                 FAILED")
 
+            // --- discarding a background tab ------------------------------
             print("")
-            print(blocks && multi ? "RESULT: pass" : "RESULT: fail")
+            // A tab the reaper could take: in the first window, not on
+            // screen, with a page in it and somewhere to go back to.
+            let spare = browser.createTab("https://example.com")
+            try? await Task.sleep(for: .seconds(2))
+            spare.load(URL(string: "https://example.org")!)
+            try? await Task.sleep(for: .seconds(2))
+            browser.activate(tab) // put something else in front
+            try? await Task.sleep(for: .seconds(1))
+
+            let wasLive = spare.isLive
+            let wentBack = spare.canGoBack
+            Reaper.shared.sweep(everything: true)
+            try? await Task.sleep(for: .seconds(1))
+
+            let dropped = !spare.isLive
+            let kept = TabState.read(spare.id) != nil
+            let stillListed = browser.all.contains { $0 === spare } && !spare.displayTitle.isEmpty
+            print("tab had a page:          \(wasLive ? "yes" : "NO")")
+            print("page taken away:         \(dropped ? "yes" : "NO — still live")")
+            print("state kept for later:    \(kept ? "yes" : "NO")")
+            print("row still in sidebar:    \(stillListed ? "yes" : "NO")")
+
+            // The tab in front must never be a candidate.
+            let frontKept = tab.isLive
+            print("front tab untouched:     \(frontKept ? "yes" : "NO — discarded")")
+
+            // Opening it again puts the page back where it was, history and
+            // all, which is the difference between discarding and closing.
+            browser.activate(spare)
+            try? await Task.sleep(for: .seconds(3))
+            let back = spare.isLive && spare.canGoBack == wentBack
+            print("woke with its history:   \(back ? "yes" : "NO")")
+
+            let memory = wasLive && dropped && kept && stillListed && frontKept && back
+            print(memory
+                ? "discarding:              works — background pages go, the tabs stay"
+                : "discarding:              FAILED")
+
+            print("")
+            print(blocks && multi && memory ? "RESULT: pass" : "RESULT: fail")
             NSApp.terminate(nil)
         }
     }

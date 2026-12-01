@@ -106,6 +106,9 @@ final class StoreData: Codable {
     var sidebarWidth: Double?
     var adblockOff: [String]?
     var devSites: [String]?
+    /// Minutes a background tab may go untouched before its page is
+    /// taken away. Zero turns it off.
+    var tabUnloadMinutes: Double?
 }
 
 final class Store {
@@ -331,6 +334,8 @@ enum Paths {
     static var session: URL { support.appendingPathComponent("session.json") }
     static var extensions: URL { support.appendingPathComponent("Extensions", isDirectory: true) }
     static var favicons: URL { support.appendingPathComponent("Favicons", isDirectory: true) }
+    /// Discarded tabs' page state, one file each. Emptied at launch.
+    static var tabState: URL { support.appendingPathComponent("TabState", isDirectory: true) }
 
     static func history(for space: Space) -> URL {
         support.appendingPathComponent(space.partition == nil ? "history.json" : "history-\(space.id).json")
