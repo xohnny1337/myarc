@@ -194,6 +194,14 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
 
     // MARK: - tabs
 
+    /// Tabs that must not be discarded: the one in front, and anything
+    /// in a pane of a split. The reaper asks for these.
+    var showing: Set<UUID> {
+        var kept = Set(stage.panes.map(\.id))
+        if let activeTab { kept.insert(activeTab.id) }
+        return kept
+    }
+
     func tabs(in space: Space) -> [Tab] {
         let mine = all.filter { $0.spaceID == space.id }
         let order = loose
