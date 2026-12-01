@@ -1,11 +1,10 @@
 name: Auto-merge dependency updates
 
-# Patch and minor bumps carry the Chromium security fixes, so sitting on them
-# is the bigger risk: once CI is green they merge themselves, and the push to
-# main publishes a release that users get through auto-update.
+# Action bumps: once CI is green they merge themselves, and the push to main
+# publishes a release that users get through auto-update.
 #
 # Majors are left alone — they arrive as their own pull request and wait for
-# a human.
+# a human, because a major action bump can change how the release is built.
 on:
   pull_request:
     types: [opened, reopened, synchronize]

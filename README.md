@@ -1,6 +1,8 @@
 # MyArc
 
-A minimal Chromium browser for macOS, built with Electron after Arc's sidebar. It has a favorites grid, nested bookmark folders, and spaces that keep work and personal accounts apart.
+A minimal WebKit browser for macOS, written in Swift after Arc's sidebar. It has a favorites grid, nested bookmark folders, and spaces that keep work and personal accounts apart.
+
+It uses the WebKit already in macOS — the engine Safari runs on — so there is no second copy of Chromium to download, update and keep in memory: about 2 MB on disk, and one process.
 
 ## Download
 
@@ -51,14 +53,21 @@ These links always point to the newest build. Older versions are on the [Release
 
 ## Development
 
-You need Node.js 22.
+You need Xcode 16.3 or later, and macOS 15.4 or later to run it.
 
 ```bash
-npm install
-npm start
+cd swift
+./scripts/bundle.sh debug   # builds build/MyArc.app
+open build/MyArc.app
 ```
 
-`npm run pack` builds an unsigned app for your machine into `dist/`.
+`./scripts/smoke-test.sh` builds it and checks the things that are easy to
+believe are working when they aren't: that the window draws, that a page
+loads, that the ad blocker blocks, and that two windows keep their own
+spaces and tabs.
+
+`swift/README.md` has the rest: what the rewrite changed, how the pieces fit
+together, and what is still rough.
 
 | Path | Contents |
 | --- | --- |
@@ -74,11 +83,11 @@ npm start
 | `lib/updater.js` | Auto-update from GitHub Releases |
 | `renderer/` | Sidebar, command bar, find bar and import UI |
 
-Data lives in `~/Library/Application Support/MyArc` for the installed app, and in `myarc` when you run it with `npm start`.
+Data lives in `~/Library/Application Support/MyArc`.
 
 ## Releases
 
-Every push to `main` runs [`.github/workflows/release.yml`](.github/workflows/release.yml). It builds the macOS app for Apple Silicon and Intel and publishes it as release `v1.0.<run number>`. To push without making a release, put `[skip ci]` in the commit message.
+Every push to `main` runs [`.github/workflows/release.yml`](.github/workflows/release.yml). It builds the macOS app for Apple Silicon and Intel, signs and notarizes each one, and publishes them as release `v1.0.<run number>`. To push without making a release, put `[skip ci]` in the commit message.
 
 The macOS build is signed and notarized using these repository secrets:
 
@@ -94,6 +103,5 @@ Without these secrets, the macOS build still works. It's ad-hoc signed and not n
 
 ## Known limitations
 
-- **Passkeys don't work.** Electron has no passkey support, so on Google sign-in use your password and 2-step verification instead.
 - **No Safe Browsing.** There are no warnings for phishing or malware sites.
-- **Only the installed app auto-updates** and can be set as the default browser. Running with `npm start` does neither.
+- **Only the installed app auto-updates** and can be set as the default browser. A build you run from `swift/build` does neither.

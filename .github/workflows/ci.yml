@@ -1,13 +1,13 @@
 name: CI
 
-# Runs on every pull request, so a dependency bump can't reach main (and
-# therefore a release, and therefore everyone's auto-update) without the app
-# being built and booted first.
+# Runs on every pull request, so nothing reaches main — and therefore a
+# release, and therefore everyone's auto-update — without the app being
+# built, booted and checked first.
+#
 # Pull requests only. Running this on pushes to main too meant every push
 # launched two macOS jobs (this and the release build) competing for the same
-# scarce macOS runner pool, which is what made this job sit unassigned for
-# 15 minutes and fail. The release workflow builds and launches the app on
-# main anyway, so the cover is the same.
+# scarce macOS runner pool. The release workflow builds and launches the app
+# on main anyway, so the cover is the same.
 on:
   pull_request:
   workflow_dispatch:
@@ -20,44 +20,68 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Named `test` because that is the context main's branch protection
+  # requires. Renaming the job stops the gate working.
   test:
     runs-on: macos-latest
     timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: swift
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-
-      - run: npm ci
-
-      # Known vulnerabilities in what ships inside the app.
-      - name: Audit runtime dependencies
-        run: npm audit --omit=dev --audit-level=moderate
-
-      # Boots the app's own modules and exercises tabs, the command bar, find,
-      # spaces, incognito, history, permissions and ad blocking.
-      - name: Smoke test
-        run: npm test
-
-      # Unsigned build: proves packaging still works without needing the
-      # signing secrets, which pull requests from forks can't read anyway.
-      - name: Build (unsigned)
-        run: npm run pack
-
-      # The packaged app must actually stay up, not just build.
-      - name: Launch the packaged app
+      # WKWebExtension — Chrome extension support — needs the macOS 15.4 SDK
+      # or newer. Fail loudly here rather than with a confusing compile error.
+      - name: Pick the newest Xcode
         run: |
-          APP=dist/mac-arm64/MyArc.app/Contents/MacOS/MyArc
-          "$APP" --user-data-dir="$RUNNER_TEMP/launch-check" > "$RUNNER_TEMP/launch.log" 2>&1 &
+          NEWEST=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$NEWEST" ] && sudo xcode-select -s "$NEWEST"
+          xcodebuild -version
+          SDK=$(xcrun --show-sdk-version --sdk macosx)
+          echo "macOS SDK $SDK"
+          if [ "$(printf '15.4\n%s\n' "$SDK" | sort -V | head -1)" != "15.4" ]; then
+            echo "::error::Needs the macOS 15.4 SDK or newer for WKWebExtension; this runner has $SDK"
+            exit 1
+          fi
+
+      - name: Build
+        run: swift build -c release
+
+      - name: Bundle the app
+        run: ./scripts/bundle.sh release
+
+      # Compiles the ad blocker and checks a tracker really is stopped,
+      # that two windows keep their own spaces and tabs, and whatever else
+      # --selftest has grown. It prints RESULT: pass only if every part held.
+      - name: Self test
+        run: |
+          set -o pipefail
+          ./build/MyArc.app/Contents/MacOS/MyArc --selftest 2>&1 | tee "$RUNNER_TEMP/selftest.log"
+          grep -q '^RESULT: pass' "$RUNNER_TEMP/selftest.log" || {
+            echo "::error::The self test did not pass"
+            exit 1
+          }
+
+      # The app must actually stay up, not just build and run one test.
+      - name: Launch the bundled app
+        run: |
+          ./build/MyArc.app/Contents/MacOS/MyArc > "$RUNNER_TEMP/launch.log" 2>&1 &
           PID=$!
           sleep 15
           if ! kill -0 "$PID" 2>/dev/null; then
-            echo "::error::The packaged app exited within 15s"
+            echo "::error::The app exited within 15s"
             cat "$RUNNER_TEMP/launch.log"
             exit 1
           fi
           kill "$PID"
-          echo "Packaged app stayed up."
+          echo "The app stayed up."
+
+      # Proves the DMG the release workflow publishes can be built and opened.
+      - name: Build and mount a DMG
+        run: |
+          ./scripts/dmg.sh build/MyArc.app build/MyArc-test.dmg
+          hdiutil attach build/MyArc-test.dmg -mountpoint "$RUNNER_TEMP/dmg" -nobrowse -quiet
+          test -d "$RUNNER_TEMP/dmg/MyArc.app" || { echo "::error::No app in the DMG"; exit 1; }
+          hdiutil detach "$RUNNER_TEMP/dmg" -quiet
+          echo "The DMG mounts and holds the app."
