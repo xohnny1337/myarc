@@ -311,9 +311,11 @@ extension AppDelegate {
             }
 
             // A tab in the second window must not show up in the first.
-            second.createTab("https://example.org")
+            // By identity, not by address: a restored session can hold a tab
+            // on the same page, and matching the URL mistook that for a leak.
+            let elsewhere = second.createTab("https://example.org")
             try? await Task.sleep(for: .seconds(1))
-            let leaked = browser.all.contains { $0.url.contains("example.org") }
+            let leaked = browser.all.contains { $0 === elsewhere }
             print("tabs stay in their window: \(leaked ? "NO — leaked" : "yes")")
 
             saveSession()
