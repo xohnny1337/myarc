@@ -6,12 +6,13 @@
   "scripts": {
     "start": "electron .",
     "pack": "electron-builder --dir --publish never -c.mac.identity=- -c.mac.hardenedRuntime=false -c.mac.notarize=false",
-    "dist": "electron-builder --publish always"
+    "dist": "electron-builder --publish always",
+    "test": "electron scripts/smoke-test.js"
   },
   "author": "",
   "license": "ISC",
   "devDependencies": {
-    "electron": "^45.3.2",
+    "electron": "^45.5.0",
     "electron-builder": "^26.18.0"
   },
   "build": {

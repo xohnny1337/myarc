@@ -1,0 +1,60 @@
+name: CI
+
+# Runs on every pull request, so a dependency bump can't reach main (and
+# therefore a release, and therefore everyone's auto-update) without the app
+# being built and booted first.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      # Known vulnerabilities in what ships inside the app.
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=moderate
+
+      # Boots the app's own modules and exercises tabs, the command bar, find,
+      # spaces, incognito, history, permissions and ad blocking.
+      - name: Smoke test
+        run: npm test
+
+      # Unsigned build: proves packaging still works without needing the
+      # signing secrets, which pull requests from forks can't read anyway.
+      - name: Build (unsigned)
+        run: npm run pack
+
+      # The packaged app must actually stay up, not just build.
+      - name: Launch the packaged app
+        run: |
+          APP=dist/mac-arm64/MyArc.app/Contents/MacOS/MyArc
+          "$APP" --user-data-dir="$RUNNER_TEMP/launch-check" > "$RUNNER_TEMP/launch.log" 2>&1 &
+          PID=$!
+          sleep 15
+          if ! kill -0 "$PID" 2>/dev/null; then
+            echo "::error::The packaged app exited within 15s"
+            cat "$RUNNER_TEMP/launch.log"
+            exit 1
+          fi
+          kill "$PID"
+          echo "Packaged app stayed up."

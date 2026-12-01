@@ -1,0 +1,50 @@
+name: Weekly dependency report
+
+# Dependabot opens the pull requests; this says what they mean. Once a week
+# it writes an issue with what's behind, what Electron has shipped since the
+# pinned version, and whether anything is on an unsupported release line.
+#
+# Electron only patches the newest minor in a series, so being on 45.3.x when
+# 45.5.0 exists means getting no security fixes at all. That's the case this
+# is here to catch.
+on:
+  schedule:
+    - cron: '17 7 * * 1' # Monday mornings
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build the report
+        id: report
+        run: node scripts/dependency-report.js >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BODY=$(node scripts/dependency-report.js)
+          TITLE="Dependency report"
+          EXISTING=$(gh issue list --label dependencies --state open \
+            --search "$TITLE in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body "$BODY"
+            gh issue comment "$EXISTING" --body "Updated $(date -u +%Y-%m-%d)."
+          else
+            gh issue create --title "$TITLE" --body "$BODY" --label dependencies
+          fi

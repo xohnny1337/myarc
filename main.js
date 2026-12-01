@@ -1,8 +1,8 @@
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { app, ipcMain, Menu, nativeTheme } = require('electron')
+const { app, Menu, nativeTheme } = require('electron')
 const { Store } = require('./lib/store')
-const { Browser } = require('./lib/browser')
+const { Browser, registerIpc } = require('./lib/browser')
 const { Histories } = require('./lib/history')
 const { buildMenu } = require('./lib/menu')
 const { startUpdater } = require('./lib/updater')
@@ -57,17 +57,7 @@ const createBrowser = () => {
   })
 }
 
-// Two-finger swipe on a page (tab-preload.js): back or forward in that tab.
-ipcMain.on('tab-swipe', (event, direction) => {
-  browser?.swipeNavigate(event.sender, direction)
-})
-ipcMain.handle('tab-swipe-recent', (event) => browser?.recentSwipe(event.sender) ?? false)
-
-ipcMain.on('action', (event, action) => {
-  if (!browser?.win) return
-  if (!browser.isUiSender(event.sender)) return
-  if (action && typeof action.type === 'string') browser.handle(action)
-})
+registerIpc(() => browser)
 
 app.whenReady().then(() => {
   // Packaged builds get the icon from build/icon.icns; show it in the Dock

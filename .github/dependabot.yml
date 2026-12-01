@@ -1,0 +1,43 @@
+version: 2
+
+# Electron ships patch releases 2–3 times a week and only the newest minor in
+# a series gets Chromium security fixes, so falling a few releases behind
+# means getting none. Dependabot checks daily and opens the pull requests; CI
+# gates them and auto-merge.yml merges the safe ones.
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: daily
+      time: '06:00'
+      timezone: Europe/Oslo
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: deps
+    labels:
+      - dependencies
+    groups:
+      # One pull request for all the routine bumps, including Electron
+      # patches, which is where the Chromium security fixes arrive.
+      patch-and-minor:
+        patterns:
+          - '*'
+        update-types:
+          - patch
+          - minor
+      # Majors fall outside this group, so each arrives as its own pull
+      # request for review. Electron majors can change APIs the app uses.
+  # The release pipeline runs third-party actions (checkout, setup-node);
+  # keep those current too.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    labels:
+      - dependencies
+    groups:
+      actions:
+        patterns:
+          - '*'
