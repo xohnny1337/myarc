@@ -29,6 +29,13 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
     private var loose: [UUID] = []
     /// Activation history, most recent last.
     private var recent: [UUID] = []
+
+    /// The tab used before this one, in this space. Control-Tab's other end.
+    var previousTab: Tab? {
+        recent.dropLast().reversed()
+            .compactMap { id in all.first { $0.id == id } }
+            .first { $0.spaceID == spaceID && $0 !== activeTab }
+    }
     private(set) var activeTab: Tab?
 
     var sidebarWidth: CGFloat

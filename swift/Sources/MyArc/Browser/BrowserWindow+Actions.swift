@@ -28,6 +28,89 @@ extension BrowserWindow {
         }
     }
 
+    // MARK: - moving about
+    //
+    // The keys Arc put these on, for the things this browser has. Arc's own
+    // ⌘1–9 jumps to a pinned tab; here those nine are the favourites grid,
+    // which came first and is where the muscle memory already is, so they
+    // are left alone.
+
+    /// ⌃Tab: back to the tab used before this one, and back again.
+    func toggleRecentTab() {
+        guard let previous = previousTab else { return }
+        activate(previous)
+    }
+
+    /// ⌥⌘↑ / ⌥⌘↓: up and down this space's tabs, stopping at the ends.
+    func stepTab(by step: Int) {
+        let tabs = looseTabs(in: space)
+        guard let active = activeTab, let at = tabs.firstIndex(where: { $0 === active }),
+              tabs.indices.contains(at + step)
+        else { return }
+        activate(tabs[at + step])
+    }
+
+    /// ⌥⌘← / ⌥⌘→: the space to either side, as a sideways swipe does.
+    func stepSpace(by step: Int) {
+        let spaces = store.allSpaces
+        guard let at = spaces.firstIndex(where: { $0.id == spaceID }),
+              spaces.indices.contains(at + step)
+        else { return }
+        switchSpace(spaces[at + step].id)
+    }
+
+    /// ⌃1–9: straight to a space by its place in the row.
+    func focusSpace(_ index: Int) {
+        let spaces = store.allSpaces
+        guard spaces.indices.contains(index) else { return }
+        switchSpace(spaces[index].id)
+    }
+
+    /// ⌃⇧1 / ⌃⇧2: which half of a split takes the page commands.
+    func focusPane(_ index: Int) {
+        guard stage.isSplit else { return }
+        stage.focus(index)
+    }
+
+    // MARK: - zoom
+    //
+    // WebKit holds the factor per web view, so it stays with the tab and
+    // comes back with it. Kept inside a range a page can still be read at.
+
+    private var zoomSteps: [CGFloat] { [0.5, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3] }
+
+    func zoom(by step: Int) {
+        guard let view = activeTab?.webView else { return }
+        let steps = zoomSteps
+        // The nearest step to where it is now, then one along from there.
+        let at = steps.enumerated().min { abs($0.element - view.pageZoom) < abs($1.element - view.pageZoom) }?.offset ?? 3
+        let next = min(max(at + step, 0), steps.count - 1)
+        view.pageZoom = steps[next]
+        notify(steps[next] == 1 ? "Actual Size" : "Zoom \(Int(steps[next] * 100))%")
+    }
+
+    func resetZoom() {
+        guard let view = activeTab?.webView else { return }
+        view.pageZoom = 1
+        notify("Actual Size")
+    }
+
+    // MARK: - copying the address
+
+    /// ⌥⇧⌘C: the page as a Markdown link, for notes and pull requests.
+    func copyURLAsMarkdown() {
+        guard let tab = activeTab, !tab.url.isEmpty else { return }
+        let title = tab.displayTitle.isEmpty ? tab.url : tab.displayTitle
+        // ] and \ would end the label early or escape the next character.
+        let safe = title
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "[", with: "\\[")
+            .replacingOccurrences(of: "]", with: "\\]")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("[\(safe)](\(tab.url))", forType: .string)
+        notify("Copied Markdown link")
+    }
+
     // MARK: - PDF
 
     /// ⌘P: the page as it looks on screen, written to a PDF.

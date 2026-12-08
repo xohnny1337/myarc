@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         takeSnapshotIfAsked()
         runSelfTestIfAsked()
         offerArcImportOnFirstRun()
+        watchForArrowNavigation()
 
         // The menus follow whichever window is in front, and so do
         // extensions asking which window is current.
@@ -147,14 +148,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The Bookmarks menu lists the first nine favorites, so it's rebuilt
-    /// when they change.
+    /// The Bookmarks menu lists the first nine favorites and the Spaces
+    /// menu the first nine spaces, so it's rebuilt when either changes.
     func refreshMenu() {
         let favorites = (front?.space ?? store.space).favorites
-        let signature = favorites.prefix(9).map { "\($0.id):\($0.label)" }.joined(separator: "|")
+        let spaces = store.allSpaces.prefix(9).map(\.name)
+        let signature = (favorites.prefix(9).map { "\($0.id):\($0.label)" } + spaces)
+            .joined(separator: "|")
         guard signature != favoritesSignature || NSApp.mainMenu == nil else { return }
         favoritesSignature = signature
-        NSApp.mainMenu = menu.build(favorites: favorites)
+        NSApp.mainMenu = menu.build(favorites: favorites, spaces: Array(spaces))
     }
 
     // MARK: - menu actions
@@ -167,6 +170,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func newIncognito() { window?.openIncognito() }
     @objc func closeTab() { window?.closeActive() }
     @objc func reopenClosedTab() { window?.reopenClosed() }
+    @objc func clearTabs() { window?.clearTabs() }
+    @objc func toggleRecentTab() { window?.toggleRecentTab() }
+    @objc func previousTab() { window?.stepTab(by: -1) }
+    @objc func nextTab() { window?.stepTab(by: 1) }
+    @objc func previousSpace() { window?.stepSpace(by: -1) }
+    @objc func nextSpace() { window?.stepSpace(by: 1) }
+    @objc func focusSpace(_ sender: NSMenuItem) { window?.focusSpace(sender.tag) }
+    @objc func focusPane(_ sender: NSMenuItem) { window?.focusPane(sender.tag) }
+    @objc func zoomIn() { window?.zoom(by: 1) }
+    @objc func zoomOut() { window?.zoom(by: -1) }
+    @objc func resetZoom() { window?.resetZoom() }
+    @objc func copyURLAsMarkdown() { window?.copyURLAsMarkdown() }
     @objc func toggleSidebar() { window?.toggleSidebar() }
     @objc func splitPage() { window?.splitCurrent() }
     @objc func closePane() { window?.closePane() }
@@ -406,6 +421,39 @@ extension AppDelegate {
     func offerArcImportOnFirstRun() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             MainActor.assumeIsolated { self?.front?.offerArcImportOnFirstRun() }
+        }
+    }
+}
+
+// MARK: - Arc's arrow keys
+
+extension AppDelegate {
+    /// ⌘← and ⌘→ go back and forward, as they do in Arc, alongside ⌘[ and ⌘].
+    ///
+    /// Not menu items: a second row saying "Back" only to carry a second key
+    /// is clutter, and AppKit will not fire a hidden one. So the keys are
+    /// watched directly.
+    ///
+    /// They are left alone while anything is being typed. In a text field
+    /// ⌘← and ⌘→ are start and end of the line, and taking those would make
+    /// the address bar behave unlike every other box on the Mac.
+    func watchForArrowNavigation() {
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, let window = self.front else { return event }
+                let wanted: NSEvent.ModifierFlags = [.command]
+                guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == wanted,
+                      let key = event.charactersIgnoringModifiers?.unicodeScalars.first?.value
+                else { return event }
+                // A field editor is in front: the keys are the text's.
+                if let responder = window.window?.firstResponder,
+                   responder is NSText || responder is NSTextView { return event }
+                switch Int(key) {
+                case NSLeftArrowFunctionKey: window.activeTab?.goBack(); return nil
+                case NSRightArrowFunctionKey: window.activeTab?.goForward(); return nil
+                default: return event
+                }
+            }
         }
     }
 }

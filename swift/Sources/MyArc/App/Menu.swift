@@ -11,7 +11,7 @@ final class MainMenu {
         self.app = app
     }
 
-    func build(favorites: [Node]) -> NSMenu {
+    func build(favorites: [Node], spaces: [String]) -> NSMenu {
         let root = NSMenu()
 
         // MyArc
@@ -43,10 +43,12 @@ final class MainMenu {
         item(file, "Open Location", #selector(AppDelegate.openLocation), "l")
         item(file, "New Incognito Space", #selector(AppDelegate.newIncognito), "n", [.command, .shift])
         item(file, "Copy URL", #selector(AppDelegate.copyURL), "c", [.command, .shift])
+        item(file, "Copy URL as Markdown", #selector(AppDelegate.copyURLAsMarkdown), "c", [.command, .option, .shift])
         item(file, "Import from Arc…", #selector(AppDelegate.importFromArc))
         item(file, "Save as PDF…", #selector(AppDelegate.savePDF), "p")
         file.addItem(.separator())
         item(file, "Close Tab", #selector(AppDelegate.closeTab), "w")
+        item(file, "Clear Unpinned Tabs", #selector(AppDelegate.clearTabs), "k", [.command, .shift])
         attach(root, "File", file)
 
         // Edit
@@ -83,6 +85,10 @@ final class MainMenu {
         item(view, "Back", #selector(AppDelegate.goBack), "[")
         item(view, "Forward", #selector(AppDelegate.goForward), "]")
         view.addItem(.separator())
+        item(view, "Zoom In", #selector(AppDelegate.zoomIn), "+")
+        item(view, "Zoom Out", #selector(AppDelegate.zoomOut), "-")
+        item(view, "Actual Size", #selector(AppDelegate.resetZoom), "0")
+        view.addItem(.separator())
         item(view, "Inspector", #selector(AppDelegate.toggleInspector), "i", [.command, .option])
         view.addItem(.separator())
         let fullScreen = view.addItem(
@@ -117,6 +123,37 @@ final class MainMenu {
         item(history, "Clear Browsing History…", #selector(AppDelegate.clearHistory))
         item(history, "Clear Browsing Data…", #selector(AppDelegate.clearBrowsingData), "\u{8}", [.command, .shift])
         attach(root, "History", history)
+
+        // Spaces — Arc's own keys for getting about without the mouse.
+        let spacesMenu = NSMenu()
+        item(spacesMenu, "Previous Space", #selector(AppDelegate.previousSpace),
+             String(UnicodeScalar(NSLeftArrowFunctionKey)!), [.command, .option])
+        item(spacesMenu, "Next Space", #selector(AppDelegate.nextSpace),
+             String(UnicodeScalar(NSRightArrowFunctionKey)!), [.command, .option])
+        if !spaces.isEmpty {
+            spacesMenu.addItem(.separator())
+            // The first nine spaces, on ⌃1–⌃9. ⌘1–⌘9 is already favorites.
+            for (index, name) in spaces.prefix(9).enumerated() {
+                let entry = item(
+                    spacesMenu,
+                    name.isEmpty ? "Space \(index + 1)" : name,
+                    #selector(AppDelegate.focusSpace(_:)),
+                    "\(index + 1)",
+                    [.control]
+                )
+                entry.tag = index
+            }
+        }
+        spacesMenu.addItem(.separator())
+        item(spacesMenu, "Previous Tab", #selector(AppDelegate.previousTab),
+             String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command, .option])
+        item(spacesMenu, "Next Tab", #selector(AppDelegate.nextTab),
+             String(UnicodeScalar(NSDownArrowFunctionKey)!), [.command, .option])
+        item(spacesMenu, "Last Used Tab", #selector(AppDelegate.toggleRecentTab), "\t", [.control])
+        spacesMenu.addItem(.separator())
+        item(spacesMenu, "Focus Left Pane", #selector(AppDelegate.focusPane(_:)), "1", [.control, .shift]).tag = 0
+        item(spacesMenu, "Focus Right Pane", #selector(AppDelegate.focusPane(_:)), "2", [.control, .shift]).tag = 1
+        attach(root, "Spaces", spacesMenu)
 
         // Window
         let windowMenu = NSMenu()
