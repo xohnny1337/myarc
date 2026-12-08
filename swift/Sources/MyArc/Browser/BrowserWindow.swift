@@ -76,6 +76,12 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
+        // ARC owns the window through `self.window`. AppKit's default is to
+        // release a window again when it closes, which with ARC is one
+        // release too many: the window is freed while this still points at
+        // it, and the next drain of the autorelease pool lands on freed
+        // memory. That is the crash report after every quit.
+        window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 720, height: 420)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden

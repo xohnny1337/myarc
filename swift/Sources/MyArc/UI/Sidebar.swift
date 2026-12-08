@@ -39,19 +39,24 @@ final class Sidebar: FlippedView {
     private let forward = NSButton()
     private let reloadButton = NSButton()
     private let urlbar = NSButton()
+    /// The address, drawn apart from the button so it can be truncated and
+    /// kept clear of the buttons at the bar's right end.
+    private let urlText = PassthroughLabel(labelWithString: "")
     private let copyURL = NSButton()
     private let siteMenu = NSButton()
     private let extensionsRow = FlippedView()
 
     // body
     private let favorites = FavoritesGrid()
-    private let scroll = NSScrollView()
+    private let scroll = VerticalScrollView()
     private let outline = NSOutlineView()
     private let spaceTitle = NSTextField(labelWithString: "")
 
     // footer
     private let footer = FlippedView()
     private let add = NSButton()
+    /// The spaces row, rebuilt on reload and placed in layout().
+    private var spaceButtons: [SpaceButton] = []
     private let toastLabel = NSTextField(labelWithString: "")
     private var toastTimer: Timer?
 
@@ -102,6 +107,13 @@ final class Sidebar: FlippedView {
         urlbar.font = Theme.rowFont
         urlbar.contentTintColor = Theme.textMid
         addSubview(urlbar)
+
+        urlText.font = Theme.rowFont
+        urlText.textColor = Theme.text
+        urlText.lineBreakMode = .byTruncatingTail
+        urlText.maximumNumberOfLines = 1
+        urlText.cell?.truncatesLastVisibleLine = true
+        addSubview(urlText)
 
         copyURL.configure(from: iconButton("square.on.square", "Copy URL (⇧⌘C)", #selector(copyAddress)))
         siteMenu.configure(from: iconButton("slider.horizontal.3", "Site Settings", #selector(showSiteMenu)))
@@ -191,6 +203,12 @@ final class Sidebar: FlippedView {
         let small: CGFloat = 22
         siteMenu.frame = NSRect(x: urlbar.frame.maxX - small - 6, y: y + 6, width: small, height: small)
         copyURL.frame = NSRect(x: siteMenu.frame.minX - small - 2, y: y + 6, width: small, height: small)
+        // The address stops before the buttons rather than running under them.
+        let reserved: CGFloat = siteMenu.isHidden ? 10 : (urlbar.frame.maxX - copyURL.frame.minX) + 6
+        urlText.frame = NSRect(
+            x: gap + 10, y: y + 9,
+            width: max(0, inner - 10 - reserved), height: 17
+        )
         y += 34 + gap
 
         let hasActions = !extensionsRow.subviews.isEmpty
@@ -219,8 +237,11 @@ final class Sidebar: FlippedView {
         footer.frame = NSRect(x: gap, y: bounds.height - footerHeight - gap / 2, width: inner, height: footerHeight)
         add.frame = NSRect(x: gap + inner - buttons, y: footer.frame.minY + (footerHeight - buttons) / 2, width: buttons, height: buttons)
         // The space buttons are made in reload(); here they're only placed.
-        for (index, button) in footer.subviews.enumerated() {
-            button.frame = NSRect(x: CGFloat(index) * 30, y: 4, width: 28, height: 28)
+        var spaceX: CGFloat = 0
+        for button in spaceButtons {
+            let itemWidth: CGFloat = button.isCurrent ? 24 : 18
+            button.frame = NSRect(x: spaceX, y: 6, width: itemWidth, height: 24)
+            spaceX += itemWidth + 4
         }
     }
 
@@ -232,8 +253,9 @@ final class Sidebar: FlippedView {
 
         // address bar
         let tab = browser.activeTab
-        urlbar.title = "  " + Address.pretty(tab?.url)
-        urlbar.contentTintColor = tab == nil ? Theme.textDim : Theme.text
+        urlbar.title = ""
+        urlText.stringValue = Address.pretty(tab?.url)
+        urlText.textColor = tab == nil ? Theme.textDim : Theme.text
         back.isEnabled = tab?.canGoBack ?? false
         forward.isEnabled = tab?.canGoForward ?? false
         reloadButton.isEnabled = tab != nil
@@ -304,28 +326,77 @@ final class Sidebar: FlippedView {
         }
     }
 
+    // MARK: - swiping between spaces
+
+    /// Finger travel so far in the gesture being made, and whether this
+    /// gesture has already switched.
+    private var swipeAcross: CGFloat = 0
+    private var swipeSpent = false
+    /// How far the fingers have to travel to switch.
+    private let swipeThreshold: CGFloat = 80
+
+    /// A two-finger sideways swipe anywhere over the sidebar switches to the
+    /// next or previous space, the same as clicking its dot. Swiping past the
+    /// first or last space does nothing.
+    override func scrollWheel(with event: NSEvent) {
+        let spaces = store.allSpaces
+        guard abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY),
+              spaces.count > 1, renaming == nil
+        else { return super.scrollWheel(with: event) }
+
+        // A trackpad keeps sending decaying momentum after the fingers lift.
+        // That must not switch a second time.
+        guard event.momentumPhase == [] else { return }
+        switch event.phase {
+        case .began, .mayBegin:
+            swipeAcross = 0
+            swipeSpent = false
+        case .ended, .cancelled:
+            swipeAcross = 0
+            swipeSpent = false
+            return
+        default:
+            break
+        }
+        guard !swipeSpent else { return }
+
+        swipeAcross += event.scrollingDeltaX
+        // Fingers to the left (content rightwards) means the next space.
+        let step = swipeAcross < 0 ? 1 : -1
+        guard let index = spaces.firstIndex(where: { $0.id == browser.space.id }) else { return }
+        guard spaces.indices.contains(index + step) else {
+            swipeAcross = 0 // a dead end: nothing in that direction
+            return
+        }
+        guard abs(swipeAcross) > swipeThreshold else { return }
+        swipeSpent = true
+        swipeAcross = 0
+        browser.switchSpace(spaces[index + step].id)
+    }
+
     // MARK: - spaces
 
     private func rebuildSpaces() {
         footer.subviews.forEach { $0.removeFromSuperview() }
+        spaceButtons = []
         let spaces = store.allSpaces
         let active = browser.space.id
-        var x: CGFloat = 0
         for space in spaces {
-            let button = NSButton(frame: NSRect(x: x, y: 4, width: 28, height: 28))
-            button.isBordered = false
-            button.bezelStyle = .inline
-            let symbol = space.isIncognito ? "eyeglasses" : "square.stack"
-            button.image = Icons.symbol(symbol, size: 13)
-            button.contentTintColor = space.id == active ? Theme.text : Theme.textDim
+            let button = SpaceButton()
+            button.isCurrent = space.id == active
+            button.isIncognito = space.isIncognito
+            button.letter = String(
+                space.name.trimmingCharacters(in: .whitespaces).first
+                    .map { String($0).uppercased() } ?? "?"
+            )
             button.toolTip = space.name
             button.target = self
             button.action = #selector(spaceHit(_:))
             button.identifier = NSUserInterfaceItemIdentifier(space.id)
-            if space.id == active { button.fill(Theme.activeRow, radius: 6) }
             footer.addSubview(button)
-            x += 30
+            spaceButtons.append(button)
         }
+        needsLayout = true
     }
 
     @objc private func spaceHit(_ sender: NSButton) {
@@ -875,8 +946,22 @@ final class FavoritesGrid: FlippedView {
 
     private var nodes: [Node] = []
     private var activeID: String?
-    private let tile: CGFloat = 56
-    private let spacing: CGFloat = 6
+    /// Tiles are 110pt wide given the room, but never so wide that fewer
+    /// than two fit a row: at the narrowest sidebar they shrink to a half
+    /// instead of a third. This is what the Electron build's CSS said with
+    /// `minmax(min(110px, calc((100% - gap) / 2)), 1fr)`.
+    private let tileHeight: CGFloat = 48
+    private let preferredTile: CGFloat = 110
+    private let spacing: CGFloat = 8
+
+    /// How the tiles fall for a given width.
+    private func geometry(for width: CGFloat) -> (columns: Int, tileWidth: CGFloat) {
+        let smallest = min(preferredTile, (width - spacing) / 2)
+        guard smallest > 0 else { return (1, max(0, width)) }
+        let columns = max(1, Int((width + spacing) / (smallest + spacing)))
+        let tileWidth = (width - spacing * CGFloat(columns - 1)) / CGFloat(columns)
+        return (columns, tileWidth)
+    }
     /// Where the tile would land, while something is being dragged over.
     private var insertion: Int?
 
@@ -900,22 +985,22 @@ final class FavoritesGrid: FlippedView {
 
     func height(for width: CGFloat) -> CGFloat {
         guard !nodes.isEmpty, width > 0 else { return 0 }
-        let columns = max(1, Int((width + spacing) / (tile + spacing)))
+        let columns = geometry(for: width).columns
         let rows = (nodes.count + columns - 1) / columns
-        return CGFloat(rows) * tile + CGFloat(max(0, rows - 1)) * spacing
+        return CGFloat(rows) * tileHeight + CGFloat(max(0, rows - 1)) * spacing
     }
 
     private func rebuild() {
         subviews.forEach { $0.removeFromSuperview() }
         guard bounds.width > 0 else { return }
-        let columns = max(1, Int((bounds.width + spacing) / (tile + spacing)))
+        let (columns, tileWidth) = geometry(for: bounds.width)
         for (index, node) in nodes.enumerated() {
             let row = index / columns
             let column = index % columns
             let frame = NSRect(
-                x: CGFloat(column) * (tile + spacing),
-                y: CGFloat(row) * (tile + spacing),
-                width: tile, height: tile
+                x: CGFloat(column) * (tileWidth + spacing),
+                y: CGFloat(row) * (tileHeight + spacing),
+                width: tileWidth, height: tileHeight
             )
             let button = FavoriteTile(frame: frame)
             button.node = node
@@ -944,28 +1029,24 @@ final class FavoritesGrid: FlippedView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let insertion else { return }
-        let columns = self.columns
+        let (columns, tileWidth) = geometry(for: bounds.width)
         let row = insertion / columns
         let column = insertion % columns
-        let x = CGFloat(column) * (tile + spacing) - spacing / 2
-        let y = CGFloat(row) * (tile + spacing)
+        let x = CGFloat(column) * (tileWidth + spacing) - spacing / 2
+        let y = CGFloat(row) * (tileHeight + spacing)
         Theme.accentRing.setFill()
         NSBezierPath(
-            roundedRect: NSRect(x: max(0, x), y: y, width: 2, height: tile),
+            roundedRect: NSRect(x: max(0, x), y: y, width: 2, height: tileHeight),
             xRadius: 1, yRadius: 1
         ).fill()
-    }
-
-    private var columns: Int {
-        max(1, Int((bounds.width + spacing) / (tile + spacing)))
     }
 
     /// The slot a point falls nearest: the gap before a tile, so dropping
     /// between two is unambiguous.
     private func slot(at point: NSPoint) -> Int {
-        let columns = self.columns
-        let row = max(0, Int(point.y / (tile + spacing)))
-        let acrossExact = (point.x + spacing / 2) / (tile + spacing)
+        let (columns, tileWidth) = geometry(for: bounds.width)
+        let row = max(0, Int(point.y / (tileHeight + spacing)))
+        let acrossExact = (point.x + spacing / 2) / (tileWidth + spacing)
         let column = max(0, min(columns, Int(acrossExact.rounded())))
         return min(nodes.count, row * columns + column)
     }
@@ -1126,5 +1207,118 @@ extension NSButton {
         target = other.target
         action = other.action
         imagePosition = .imageOnly
+    }
+}
+
+// MARK: - small pieces
+
+/// A label that lets clicks through to whatever is behind it, so the address
+/// can sit on top of the button that opens the address editor.
+final class PassthroughLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// The sidebar list scrolls up and down only. A sideways swipe is the
+/// sidebar's to handle, so hand those events on rather than eating them.
+final class VerticalScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) {
+            nextResponder?.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+}
+
+/// One space in the footer row, Arc-style: the space you are in shows its
+/// first letter in a rounded tile, the others are quiet dots that brighten
+/// under the pointer.
+@MainActor
+final class SpaceButton: NSButton {
+    var letter = "?"
+    var isCurrent = false
+    var isIncognito = false
+    private var hovering = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        title = ""
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow],
+            owner: self
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovering = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovering = false
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard isCurrent else { return drawDot() }
+        let tile = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+        Theme.tileHover.setFill()
+        tile.fill()
+        Theme.hairline.setStroke()
+        tile.lineWidth = 1
+        tile.stroke()
+        if isIncognito {
+            let size: CGFloat = 15
+            let box = NSRect(
+                x: bounds.midX - size / 2, y: bounds.midY - size / 2,
+                width: size, height: size
+            )
+            let glyph = NSImage(systemSymbolName: "eyeglasses", accessibilityDescription: nil)?
+                .withSymbolConfiguration(
+                    NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
+                        .applying(NSImage.SymbolConfiguration(paletteColors: [Theme.text]))
+                )
+            glyph?.draw(in: box)
+            return
+        }
+        let text = letter as NSString
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .bold),
+            .foregroundColor: Theme.text,
+        ]
+        let size = text.size(withAttributes: attributes)
+        text.draw(
+            at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2),
+            withAttributes: attributes
+        )
+    }
+
+    /// Not the current space: a 5pt dot, hollow when the space is incognito.
+    private func drawDot() {
+        let side: CGFloat = 5
+        let box = NSRect(
+            x: bounds.midX - side / 2, y: bounds.midY - side / 2,
+            width: side, height: side
+        )
+        let dot = NSBezierPath(ovalIn: box)
+        let strength: CGFloat = hovering ? 0.5 : 0.22
+        if isIncognito {
+            NSColor(white: 1, alpha: strength).setStroke()
+            dot.lineWidth = 1.2
+            dot.stroke()
+        } else {
+            NSColor(white: 1, alpha: strength).setFill()
+            dot.fill()
+        }
     }
 }
