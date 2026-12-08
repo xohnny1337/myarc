@@ -182,6 +182,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func clearBrowsingData() { window?.clearBrowsingData() }
     @objc func importFromArc() { window?.importFromArc() }
     @objc func setDefaultBrowser() { window?.setAsDefaultBrowser() }
+    @objc func showPasswords() { PasswordsPanel.shared.show() }
+
+    @objc func importPasswords() {
+        PasswordsPanel.shared.show()
+        PasswordImport.run(from: NSApp.keyWindow) { PasswordsPanel.shared.load() }
+    }
+
     @objc func addExtension() { window?.addExtension() }
     @objc func manageExtensions() { window?.manageExtensions() }
     @objc func updateFilterLists() { window?.updateFilterLists() }
