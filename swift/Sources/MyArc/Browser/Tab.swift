@@ -88,6 +88,14 @@ final class Tab: NSObject, Identifiable {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.preferences.isElementFullscreenEnabled = true
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+
+        // `isInspectable` alone only opens the door to a remote inspector —
+        // Safari's Develop menu. The inspector this app opens itself is the
+        // local one, and WebKit gates that on a preference it exposes to
+        // Objective-C but not to Swift, so it is set by name. Without it
+        // `_WKInspector.show()` returns without complaint and nothing
+        // appears, which is what the Developer Mode bug button used to do.
+        configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
         // Present as Safari. WebKit *is* Safari's engine, so unlike the
         // Electron build there is nothing to spoof: sites that refused
         // Chromium-that-isn't-Chrome (Google sign-in) just work.

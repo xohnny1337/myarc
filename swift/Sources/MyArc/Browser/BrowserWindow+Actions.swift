@@ -142,6 +142,41 @@ extension BrowserWindow {
 
     // MARK: - import from Arc
 
+    /// The first time MyArc opens on a Mac that has Arc, offer to bring the
+    /// spaces across. The importer has always been there under File, but a
+    /// brand new window with an empty sidebar gives nobody a reason to go
+    /// looking for it.
+    ///
+    /// Asked once and never again, whichever way it is answered. It stays
+    /// quiet when there is no Arc to import from, when the sidebar already
+    /// has something in it — this is for a fresh start, not a profile that
+    /// has been in use — and during the snapshot and self-test runs, which
+    /// must not stop on a dialog.
+    func offerArcImportOnFirstRun() {
+        let asked = "didOfferArcImport"
+        let defaults = UserDefaults.standard
+        let testing = CommandLine.arguments.contains("--snapshot")
+            || CommandLine.arguments.contains("--selftest")
+        guard !testing, !defaults.bool(forKey: asked),
+              store.data.spaces.allSatisfy({ $0.pinned.isEmpty }),
+              FileManager.default.fileExists(atPath: ArcImport.sidebarFile.path)
+        else { return }
+        defaults.set(true, forKey: asked)
+
+        Task { @MainActor in
+            let answer = await Dialogs.ask(
+                message: "Bring your Arc spaces over?",
+                detail: "Arc is installed on this Mac. MyArc can copy its spaces, "
+                    + "folders and pinned tabs across. Nothing in Arc is changed.",
+                buttons: ["Import…", "Not Now"],
+                style: .informational,
+                window: window
+            )
+            guard answer.button == 0 else { return }
+            importFromArc()
+        }
+    }
+
     func importFromArc() {
         Task { @MainActor in
             let spaces: [ArcImport.ArcSpace]

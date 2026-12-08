@@ -335,6 +335,7 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
 
     func close(_ tab: Tab) {
         guard let index = all.firstIndex(where: { $0 === tab }) else { return }
+        remember(tab)
         if findBar?.tab === tab { closeFind(focusPage: false) }
         Extensions.shared.closed(tab)
         all.remove(at: index)
@@ -369,6 +370,37 @@ final class BrowserWindow: NSObject, NSWindowDelegate {
 
     private func lastTab(in spaceID: String) -> Tab? {
         recent.reversed().compactMap { id in all.first { $0.id == id } }.first { $0.spaceID == spaceID }
+    }
+
+    // MARK: - reopening a closed tab
+
+    /// A tab that was closed, kept so Shift-Cmd-T can put it back.
+    struct ClosedTab {
+        let url: String
+        let spaceID: String
+    }
+
+    /// Newest last. Bookmarked tabs are left out — closing one only puts
+    /// the page away, the bookmark is still sitting in the sidebar — and so
+    /// are incognito ones, since a space that forgets when it closes should
+    /// not leave its pages on a list.
+    private(set) var closedTabs: [ClosedTab] = []
+    private let closedTabLimit = 25
+
+    private func remember(_ tab: Tab) {
+        guard tab.bookmarkID == nil, !tab.url.isEmpty,
+              store.space(tab.spaceID)?.isIncognito != true
+        else { return }
+        closedTabs.append(ClosedTab(url: tab.url, spaceID: tab.spaceID))
+        if closedTabs.count > closedTabLimit { closedTabs.removeFirst() }
+    }
+
+    /// Puts the last closed tab back, in the space it was closed from.
+    func reopenClosed() {
+        guard let last = closedTabs.popLast() else { return notify("No closed tabs") }
+        guard let space = store.space(last.spaceID) else { return }
+        if last.spaceID != spaceID { switchSpace(last.spaceID) }
+        createTab(last.url, activate: true, space: space)
     }
 
     func open(_ input: String, newTab: Bool, intoNewPane: Bool = false) {

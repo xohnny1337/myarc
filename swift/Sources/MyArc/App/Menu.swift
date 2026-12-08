@@ -39,6 +39,7 @@ final class MainMenu {
         let file = NSMenu()
         item(file, "New Window", #selector(AppDelegate.newWindow), "n")
         item(file, "New Tab", #selector(AppDelegate.newTab), "t")
+        item(file, "Reopen Closed Tab", #selector(AppDelegate.reopenClosedTab), "t", [.command, .shift])
         item(file, "Open Location", #selector(AppDelegate.openLocation), "l")
         item(file, "New Incognito Space", #selector(AppDelegate.newIncognito), "n", [.command, .shift])
         item(file, "Copy URL", #selector(AppDelegate.copyURL), "c", [.command, .shift])

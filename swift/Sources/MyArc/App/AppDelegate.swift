@@ -58,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         takeSnapshotIfAsked()
         runSelfTestIfAsked()
+        offerArcImportOnFirstRun()
 
         // The menus follow whichever window is in front, and so do
         // extensions asking which window is current.
@@ -165,6 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openLocation() { window?.showCommandBar(newTab: false) }
     @objc func newIncognito() { window?.openIncognito() }
     @objc func closeTab() { window?.closeActive() }
+    @objc func reopenClosedTab() { window?.reopenClosed() }
     @objc func toggleSidebar() { window?.toggleSidebar() }
     @objc func splitPage() { window?.splitCurrent() }
     @objc func closePane() { window?.closePane() }
@@ -393,6 +395,17 @@ extension AppDelegate {
                 case .failure: continuation.resume(returning: false)
                 }
             }
+        }
+    }
+}
+// MARK: - first run
+
+extension AppDelegate {
+    /// Asked once the window is up, so the question arrives on it as a sheet.
+    /// The window decides whether to ask at all.
+    func offerArcImportOnFirstRun() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            MainActor.assumeIsolated { self?.front?.offerArcImportOnFirstRun() }
         }
     }
 }

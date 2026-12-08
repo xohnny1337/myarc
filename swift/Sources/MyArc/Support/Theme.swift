@@ -21,6 +21,9 @@ enum Theme {
     static let tileHover = NSColor(white: 1, alpha: 0.08)
     static let hairline = NSColor(white: 1, alpha: 0.07)
     static let line = NSColor(white: 1, alpha: 0.08)
+    static let accent = NSColor(white: 0.96, alpha: 1)
+    static let toastBack = NSColor(white: 0.067, alpha: 0.97)
+    static let accentSoft = NSColor(white: 1, alpha: 0.10)
     static let accentRing = NSColor(white: 1, alpha: 0.30)
 
     static let rowFont = NSFont.systemFont(ofSize: 13)
