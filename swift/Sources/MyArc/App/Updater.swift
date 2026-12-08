@@ -1,12 +1,22 @@
 import AppKit
+import Security
 
 // Updates from GitHub Releases.
 //
 // No Sparkle: that's a framework and a signing key to carry for something
 // this app can do with one request. The releases API is asked what the
 // latest tag is; if it's newer than this build, the matching .dmg is
-// downloaded and opened, and you drag it over as you did the first time.
-// Nothing is installed behind your back.
+// downloaded, checked, and put in place of this app, which then restarts
+// into the new version.
+//
+// The check before anything is replaced is the part that matters. The
+// downloaded app has to be signed by the same team as the app that is
+// running, with a signature Apple's notary vouches for. An app that fails
+// that is never copied anywhere: the disk image is handed to Finder
+// instead, and you decide what to do with it. The same happens when the
+// running app can't be replaced — installed somewhere read-only, say — so
+// a failed install always leaves you holding the download rather than a
+// half-written app.
 
 @MainActor
 final class Updater {
@@ -81,18 +91,18 @@ final class Updater {
 
             let answer = await Dialogs.ask(
                 message: "MyArc \(latest) is available",
-                detail: "You're on \(currentVersion). The download opens in Finder; drag MyArc over the old one.",
-                buttons: ["Download", "Later"],
+                detail: "You're on \(currentVersion). MyArc will download it, replace itself and restart.",
+                buttons: ["Install and Restart", "Later"],
                 style: .informational,
                 window: NSApp.keyWindow
             )
             guard answer.button == 0 else { return }
             notify("Downloading MyArc \(latest)…")
-            await fetch(downloadURL, notify)
+            await fetch(downloadURL, version: latest, notify)
         }
     }
 
-    private func fetch(_ url: URL, _ notify: @escaping (String) -> Void) async {
+    private func fetch(_ url: URL, version: String, _ notify: @escaping (String) -> Void) async {
         guard let (temporary, _) = try? await URLSession.shared.download(from: url) else {
             notify("The download failed")
             return
@@ -104,8 +114,127 @@ final class Updater {
             notify("Couldn't save the download")
             return
         }
-        NSWorkspace.shared.open(target)
-        notify("Downloaded to your Downloads folder")
+        notify("Installing MyArc \(version)…")
+        await install(target, version: version, notify)
+    }
+
+    // MARK: - putting the new app in place
+
+    /// Mounts the disk image, checks what is inside it, and swaps it for
+    /// this app. Anything that goes wrong hands the disk image to Finder
+    /// and says why, which is what this used to do for every update.
+    private func install(_ dmg: URL, version: String, _ notify: @escaping (String) -> Void) async {
+        let here = Bundle.main.bundleURL
+        guard here.pathExtension == "app" else {
+            return handOver(dmg, "This build can't install itself", notify)
+        }
+
+        let mountPoint = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MyArcUpdate-" + UUID().uuidString)
+        guard run("/usr/bin/hdiutil", [
+            "attach", dmg.path, "-nobrowse", "-readonly", "-mountpoint", mountPoint.path,
+        ]) else {
+            return handOver(dmg, "Couldn't open the download", notify)
+        }
+        defer { run("/usr/bin/hdiutil", ["detach", mountPoint.path, "-quiet"]) }
+
+        let inside = (try? FileManager.default.contentsOfDirectory(
+            at: mountPoint, includingPropertiesForKeys: nil
+        )) ?? []
+        guard let fresh = inside.first(where: { $0.pathExtension == "app" }) else {
+            return handOver(dmg, "The download had no app in it", notify)
+        }
+        guard trusts(fresh) else {
+            return handOver(dmg, "That download isn't signed by MyArc — not installing it", notify)
+        }
+
+        // Staged beside the app being replaced, so the swap is a rename
+        // within one volume rather than a copy that could half-finish.
+        let staged = here.deletingLastPathComponent()
+            .appendingPathComponent(".MyArc-" + version + ".app")
+        try? FileManager.default.removeItem(at: staged)
+        guard (try? FileManager.default.copyItem(at: fresh, to: staged)) != nil else {
+            return handOver(dmg, "Couldn't write next to MyArc — install it yourself", notify)
+        }
+        guard (try? FileManager.default.replaceItem(
+            at: here, withItemAt: staged, backupItemName: nil,
+            options: [.usingNewMetadataOnly], resultingItemURL: nil
+        )) != nil else {
+            try? FileManager.default.removeItem(at: staged)
+            return handOver(dmg, "Couldn't replace MyArc — install it yourself", notify)
+        }
+
+        try? FileManager.default.removeItem(at: dmg)
+        restart(into: here)
+    }
+
+    /// True when the app at `url` is signed by the same team as this one,
+    /// with a signature Apple's notary has stamped.
+    private func trusts(_ url: URL) -> Bool {
+        guard let mine = team(of: Bundle.main.bundleURL), !mine.isEmpty else { return false }
+        var candidate: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &candidate) == errSecSuccess,
+              let code = candidate
+        else { return false }
+
+        // The same two things Gatekeeper asks on a first launch: ours, and
+        // notarised.
+        let identifier = Bundle.main.bundleIdentifier ?? "com.xohnny.myarc"
+        let rule = "anchor apple generic"
+            + " and identifier \"\(identifier)\""
+            + " and certificate leaf[subject.OU] = \"\(mine)\""
+            + " and notarized"
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess,
+              let requirement
+        else { return false }
+        return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }
+
+    /// The team the app at `url` is signed by, or nil if it isn't signed.
+    private func team(of url: URL) -> String? {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else { return nil }
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            code, SecCSFlags(rawValue: kSecCSSigningInformation), &information
+        ) == errSecSuccess, let dictionary = information as? [String: Any] else { return nil }
+        return dictionary[kSecCodeInfoTeamIdentifier as String] as? String
+    }
+
+    /// Waits for this process to go, then opens whatever replaced it.
+    private func restart(into app: URL) {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = [
+            "-c",
+            "while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done; /usr/bin/open \(quoted(app.path))",
+        ]
+        try? task.run()
+        NSApp.terminate(nil)
+    }
+
+    /// The old way out: leave the disk image open in Finder and say why.
+    private func handOver(_ dmg: URL, _ reason: String, _ notify: @escaping (String) -> Void) {
+        NSWorkspace.shared.open(dmg)
+        notify(reason)
+    }
+
+    @discardableResult
+    private func run(_ tool: String, _ arguments: [String]) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: tool)
+        task.arguments = arguments
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        guard (try? task.run()) != nil else { return false }
+        task.waitUntilExit()
+        return task.terminationStatus == 0
+    }
+
+    private func quoted(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// Compares dotted versions a piece at a time.
