@@ -42,14 +42,14 @@ final class Sidebar: FlippedView {
     /// The address, drawn apart from the button so it can be truncated and
     /// kept clear of the buttons at the bar's right end.
     private let urlText = PassthroughLabel(labelWithString: "")
-    private let copyURL = NSButton()
+    private let copyURL = CopyButton()
     private let siteMenu = NSButton()
     private let extensionsRow = FlippedView()
 
     // body
     private let favorites = FavoritesGrid()
     private let scroll = VerticalScrollView()
-    private let outline = NSOutlineView()
+    private let outline = PlainOutlineView()
     private let spaceTitle = NSTextField(labelWithString: "")
 
     // footer
@@ -57,8 +57,10 @@ final class Sidebar: FlippedView {
     private let add = NSButton()
     /// The spaces row, rebuilt on reload and placed in layout().
     private var spaceButtons: [SpaceButton] = []
-    private let toastLabel = NSTextField(labelWithString: "")
-    private var toastTimer: Timer?
+    private let toastView = Toast()
+    private var urlHover = false
+    private var actionsHeld = false
+    private var urlTracking: NSTrackingArea?
 
     private var items: [SidebarItem] = []
     /// The node being renamed in place, if any.
@@ -118,6 +120,9 @@ final class Sidebar: FlippedView {
         copyURL.configure(from: iconButton("square.on.square", "Copy URL (⇧⌘C)", #selector(copyAddress)))
         siteMenu.configure(from: iconButton("slider.horizontal.3", "Site Settings", #selector(showSiteMenu)))
         [copyURL, siteMenu].forEach { addSubview($0) }
+        // They stay out of sight until the pointer is on the address bar.
+        [copyURL, siteMenu].forEach { $0.alphaValue = 0 }
+        copyURL.onRest = { [weak self] in self?.holdActions(false) }
 
         addSubview(extensionsRow)
         addSubview(favorites)
@@ -172,12 +177,7 @@ final class Sidebar: FlippedView {
         add.configure(from: iconButton("plus", "New…", #selector(showAddMenu)))
         addSubview(add)
 
-        toastLabel.font = Theme.smallFont
-        toastLabel.textColor = Theme.text
-        toastLabel.alignment = .center
-        toastLabel.fill(Theme.raised, radius: 6)
-        toastLabel.isHidden = true
-        addSubview(toastLabel)
+        addSubview(toastView)
     }
 
     // MARK: - layout
@@ -224,17 +224,16 @@ final class Sidebar: FlippedView {
         y += 18
 
         let footerHeight: CGFloat = 36
-        let toastHeight: CGFloat = toastLabel.isHidden ? 0 : 26
-        let bodyHeight = max(0, bounds.height - y - footerHeight - toastHeight - gap)
+        let bodyHeight = max(0, bounds.height - y - footerHeight - gap)
         scroll.frame = NSRect(x: gap / 2, y: y, width: width - gap, height: bodyHeight)
         y += bodyHeight
 
-        if !toastLabel.isHidden {
-            toastLabel.frame = NSRect(x: gap, y: y, width: inner, height: 22)
-            y += toastHeight
-        }
-
         footer.frame = NSRect(x: gap, y: bounds.height - footerHeight - gap / 2, width: inner, height: footerHeight)
+        // Floats just above the footer, over the list rather than inside it.
+        toastView.frame = NSRect(
+            x: gap, y: footer.frame.minY - Toast.height - gap,
+            width: inner, height: Toast.height
+        )
         add.frame = NSRect(x: gap + inner - buttons, y: footer.frame.minY + (footerHeight - buttons) / 2, width: buttons, height: buttons)
         // The space buttons are made in reload(); here they're only placed.
         var spaceX: CGFloat = 0
@@ -435,7 +434,9 @@ final class Sidebar: FlippedView {
         guard let url = browser.activeTab?.url else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url, forType: .string)
-        toast("Copied URL")
+        // No toast: the button says so itself, right where the click was.
+        holdActions(true)
+        copyURL.flash()
     }
 
     @objc private func renameSpaceHit(_ sender: NSMenuItem) {
@@ -494,7 +495,9 @@ final class Sidebar: FlippedView {
             }
             menu.addItem(withTitle: "Reset Permissions", action: #selector(resetPermissions), keyEquivalent: "").target = self
         }
+        holdActions(true)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: siteMenu.bounds.height), in: siteMenu)
+        holdActions(false)
     }
 
     @objc private func toggleAdblock() {
@@ -587,16 +590,54 @@ final class Sidebar: FlippedView {
     // MARK: - toast
 
     func toast(_ text: String) {
-        toastLabel.stringValue = text
-        toastLabel.isHidden = false
-        needsLayout = true
-        toastTimer?.invalidate()
-        toastTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.toastLabel.isHidden = true
-                self?.needsLayout = true
-            }
+        toastView.show(text)
+    }
+
+    // MARK: - the address bar's buttons
+
+    /// Copy and Site keep out of the way until the pointer reaches the
+    /// address bar, which is what the Electron build did with
+    /// `.urlbar:hover .url-actions`. They are held open while the site menu
+    /// is down or the copy checkmark is up, so neither vanishes mid-gesture.
+    private func refreshActions(animated: Bool = true) {
+        let shown: CGFloat = (urlHover || actionsHeld) ? 1 : 0
+        guard animated else {
+            copyURL.alphaValue = shown
+            siteMenu.alphaValue = shown
+            return
         }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            copyURL.animator().alphaValue = shown
+            siteMenu.animator().alphaValue = shown
+        }
+    }
+
+    func holdActions(_ held: Bool) {
+        actionsHeld = held
+        refreshActions()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let urlTracking { removeTrackingArea(urlTracking) }
+        let area = NSTrackingArea(
+            rect: urlbar.frame,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow],
+            owner: self
+        )
+        addTrackingArea(area)
+        urlTracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        urlHover = true
+        refreshActions()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        urlHover = false
+        refreshActions()
     }
 
     // MARK: - context menus
@@ -1319,6 +1360,261 @@ final class SpaceButton: NSButton {
         } else {
             NSColor(white: 1, alpha: strength).setFill()
             dot.fill()
+        }
+    }
+}
+
+/// An outline view that draws no disclosure triangles.
+///
+/// Clicking a folder already opens and shuts it, and the icon already says
+/// which way it is, so AppKit's triangle is a second control for the same
+/// thing — and on a sidebar that is often 200 points wide it eats the left
+/// edge before any title starts.
+///
+/// Hiding it is the sanctioned move: NSOutlineView.h documents
+/// `frameOfOutlineCellAtRow:` as a subclass override point, and says an
+/// empty rect means no outline cell is drawn for that row.
+///
+/// The delegate's `shouldShowOutlineCellForItem:` reaches the same place —
+/// per the same header, returning NO is defined as making
+/// `frameOfOutlineCellAtRow:` return NSZeroRect — but it also stops the row
+/// being collapsed from the keyboard. Overriding here keeps the arrow keys.
+///
+/// Hiding the triangle does not hand back the space it was holding:
+/// measured at `indentationPerLevel` 14, a top-level row's cell starts at
+/// x=26 whether the triangle is drawn or not, and a dead gutter is the
+/// whole thing we are trying to be rid of. Reclaiming it means placing the
+/// cell. `frameOfCell(atColumn:row:)` is public but, unlike the method
+/// above, is not documented as an override point, so it is overridden
+/// conservatively: it only ever moves a cell left, and anything AppKit
+/// declines to place — it returns NSZeroRect for an out-of-range row — is
+/// handed back untouched. If a future AppKit stops asking, the gutter
+/// comes back; nothing breaks.
+final class PlainOutlineView: NSOutlineView {
+    override func frameOfOutlineCell(atRow row: Int) -> NSRect { .zero }
+
+    override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
+        let frame = super.frameOfCell(atColumn: column, row: row)
+        let depth = level(forRow: row)
+        guard frame != .zero, depth >= 0 else { return frame }
+        let wanted = CGFloat(depth) * indentationPerLevel
+        guard wanted < frame.origin.x else { return frame }
+        return NSRect(
+            x: wanted, y: frame.origin.y,
+            width: frame.width + frame.origin.x - wanted, height: frame.height
+        )
+    }
+}
+
+/// The copy-URL button, which says it worked by becoming a checkmark.
+///
+/// Copying used to raise the toast at the foot of the sidebar, which is a
+/// long way from the button you just clicked — far enough that it reads as
+/// unrelated, so you cannot tell whether the copy took. The Electron build
+/// answered at the button instead and kept the toast for the menu command,
+/// and this is that: the link icon becomes a checkmark that pops in and
+/// draws itself, holds, then goes back.
+@MainActor
+final class CopyButton: NSButton {
+    private let check = CAShapeLayer()
+    private var resting: NSImage?
+    private var timer: Timer?
+
+    /// How long the checkmark stays before the link icon comes back.
+    private let hold: TimeInterval = 1.4
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        layer?.cornerCurve = .continuous
+        check.fillColor = nil
+        check.strokeColor = Theme.accent.cgColor
+        check.lineWidth = 2
+        check.lineCap = .round
+        check.lineJoin = .round
+        check.strokeEnd = 0
+        check.isHidden = true
+        layer?.addSublayer(check)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        // Drawn at the layer's own size so the pop turns about its middle.
+        check.frame = bounds
+        check.path = Self.tick(in: bounds)
+    }
+
+    /// A checkmark across the button, in layer coordinates, which run up.
+    private static func tick(in box: NSRect) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: box.width * 0.28, y: box.height * 0.52))
+        path.addLine(to: CGPoint(x: box.width * 0.44, y: box.height * 0.34))
+        path.addLine(to: CGPoint(x: box.width * 0.73, y: box.height * 0.68))
+        return path
+    }
+
+    /// Show the checkmark. Clicking again restarts it rather than stacking.
+    func flash() {
+        timer?.invalidate()
+        if resting == nil { resting = image }
+        image = nil
+        fill(Theme.accentSoft, radius: 5)
+
+        check.removeAllAnimations()
+        check.isHidden = false
+        check.strokeEnd = 1
+
+        // The stroke drawing itself in — stroke-dashoffset, in AppKit terms.
+        let draw = CABasicAnimation(keyPath: "strokeEnd")
+        draw.fromValue = 0
+        draw.toValue = 1
+        draw.duration = 0.28
+        draw.beginTime = CACurrentMediaTime() + 0.06
+        draw.fillMode = .backwards
+        draw.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        check.add(draw, forKey: "draw")
+
+        // The pop, overshooting the way the CSS spring did.
+        let spring = CAMediaTimingFunction(controlPoints: 0.3, 1.6, 0.5, 1)
+        for (key, from, to) in [
+            ("transform.scale", 0.4, 1.0),
+            ("transform.rotation.z", -20 * Double.pi / 180, 0),
+            ("opacity", 0.0, 1.0),
+        ] {
+            let pop = CABasicAnimation(keyPath: key)
+            pop.fromValue = from
+            pop.toValue = to
+            pop.duration = 0.32
+            pop.timingFunction = spring
+            check.add(pop, forKey: key)
+        }
+
+        timer = Timer.scheduledTimer(withTimeInterval: hold, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.rest() }
+        }
+    }
+
+    /// Told when the checkmark has gone, so the sidebar can stop holding
+    /// the address bar's buttons open.
+    var onRest: (() -> Void)?
+
+    private func rest() {
+        timer?.invalidate()
+        timer = nil
+        onRest?()
+        check.removeAllAnimations()
+        check.isHidden = true
+        check.strokeEnd = 0
+        image = resting
+        contentTintColor = Theme.textMid
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+}
+
+/// The message at the foot of the sidebar — "Copied URL" and the like.
+///
+/// It floats over the list instead of taking a slice out of it. The first
+/// Swift version shortened the scroll view to make room, so every row in the
+/// sidebar jumped down and back whenever a message came and went.
+///
+/// Its shape is the Electron build's: a checkmark in the accent colour, the
+/// text beside it, a hairline ring and a shadow to lift it off the list. The
+/// text is left of centre next to its icon, which is what it was before —
+/// what looked wrong was the flat centred label sitting high in a box too
+/// tall for it, because AppKit draws a label's text at the top of its frame.
+@MainActor
+final class Toast: NSView {
+    static let height: CGFloat = 36
+
+    private let check = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+    private var timer: Timer?
+
+    /// How long a message stays up.
+    private let hold: TimeInterval = 1.6
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = Theme.toastBack.cgColor
+        layer?.cornerRadius = Theme.radius
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1
+        layer?.borderColor = Theme.accentRing.cgColor
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.7
+        layer?.shadowRadius = 12
+        layer?.shadowOffset = CGSize(width: 0, height: -8)
+        isHidden = true
+        alphaValue = 0
+
+        check.image = Icons.symbol("checkmark", size: 12, weight: .semibold)
+        check.contentTintColor = Theme.accent
+        check.imageScaling = .scaleProportionallyDown
+        addSubview(check)
+
+        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        label.textColor = Theme.text
+        label.lineBreakMode = .byTruncatingTail
+        label.cell?.truncatesLastVisibleLine = true
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let inset: CGFloat = 12
+        let glyph: CGFloat = 14
+        check.frame = NSRect(
+            x: inset, y: (bounds.height - glyph) / 2, width: glyph, height: glyph
+        )
+        // Given exactly one line's height and centred in the row, so the text
+        // sits on the middle instead of riding the top of an oversized box.
+        let line = ceil(label.font?.boundingRectForFont.height ?? 15)
+        let textX = inset + glyph + 8
+        label.frame = NSRect(
+            x: textX, y: (bounds.height - line) / 2,
+            width: max(0, bounds.width - textX - inset), height: line
+        )
+    }
+
+    func show(_ text: String) {
+        label.stringValue = text
+        timer?.invalidate()
+        isHidden = false
+        needsLayout = true
+
+        // Fades in and rises the last few points, as the Electron one did.
+        layer?.removeAnimation(forKey: "rise")
+        let rise = CABasicAnimation(keyPath: "transform.translation.y")
+        rise.fromValue = -6
+        rise.toValue = 0
+        rise.duration = 0.18
+        rise.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer?.add(rise, forKey: "rise")
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            animator().alphaValue = 1
+        }
+
+        timer = Timer.scheduledTimer(withTimeInterval: hold, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismiss() }
+        }
+    }
+
+    private func dismiss() {
+        timer?.invalidate()
+        timer = nil
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            animator().alphaValue = 0
+        } completionHandler: {
+            MainActor.assumeIsolated { [weak self] in self?.isHidden = true }
         }
     }
 }
