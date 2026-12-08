@@ -52,6 +52,9 @@ final class Tab: NSObject, Identifiable {
     var onNavigate: ((Tab) -> Void)?
 
     private var observers: [NSKeyValueObservation] = []
+    /// Takes the page's reports of what is under the pointer, for the
+    /// right-click menu.
+    private let hitRelay = PageHitRelay()
 
     init(url: String, space: Space, bookmarkID: String? = nil, restore: SavedTab? = nil) {
         self.spaceID = space.id
@@ -91,7 +94,19 @@ final class Tab: NSObject, Identifiable {
         configuration.applicationNameForUserAgent = "Version/26.0 Safari/605.1.15"
         Extensions.shared.attach(to: configuration)
 
-        let view = WKWebView(frame: .zero, configuration: configuration)
+        // Keeps the right-click menu told about what is under the pointer.
+        controller.removeScriptMessageHandler(forName: PageMenu.handlerName)
+        controller.add(hitRelay, name: PageMenu.handlerName)
+        controller.addUserScript(WKUserScript(
+            source: PageMenu.script,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+
+        let view = PageWebView(frame: .zero, configuration: configuration)
+        hitRelay.view = view
+        view.onOpenTab = { [weak self] url, activate in self?.onNewTab?(url, activate) }
+        view.onSavePDF = { [weak self] in self?.owner?.savePDF() }
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true // two-finger swipe, free
